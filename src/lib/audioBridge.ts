@@ -1,0 +1,145 @@
+import type { VoiceProfile } from './types';
+
+export interface SpeakResult {
+  used: 'kokoro' | 'browser-fallback' | 'none';
+  error?: string;
+}
+
+let activeAudio: HTMLAudioElement | null = null;
+
+export function stopAllSpeech(): void {
+  if (activeAudio) {
+    activeAudio.pause();
+    activeAudio = null;
+  }
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    window.speechSynthesis.cancel();
+  }
+}
+
+export async function speakWithVoiceProfile(
+  text: string,
+  voice: VoiceProfile,
+  kokoroEndpointOverride?: string,
+): Promise<SpeakResult> {
+  stopAllSpeech();
+  const endpoint = (kokoroEndpointOverride || voice.kokoroEndpoint || '').trim();
+
+  if (voice.engine === 'kokoro' && endpoint) {
+    try {
+      const res = await fetch('/api/audio/kokoro', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          endpointUrl: endpoint,
+          input: text,
+          voice: voice.voiceId,
+          speed: voice.speed,
+        }),
+      });
+      if (res.ok) {
+        const blob = await res.blob();
+        const url = URL.createObjectURL(blob);
+        const audio = new Audio(url);
+        activeAudio = audio;
+        await new Promise<void>((resolve, reject) => {
+          audio.onended = () => {
+            URL.revokeObjectURL(url);
+            if (activeAudio === audio) activeAudio = null;
+            resolve();
+          };
+          audio.onerror = () => {
+            URL.revokeObjectURL(url);
+            if (activeAudio === audio) activeAudio = null;
+            reject(new Error('Audio playback failed.'));
+          };
+          void audio.play().catch(reject);
+        });
+        return { used: 'kokoro' };
+      }
+    } catch {
+      // Fall through cleanly to local browser Web Speech API
+    }
+  }
+
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    return await new Promise<SpeakResult>((resolve) => {
+      const utterance = new SpeechSynthesisUtterance(text);
+      utterance.pitch = Math.min(2, Math.max(0.5, voice.pitch));
+      utterance.rate = Math.min(1.6, Math.max(0.6, voice.speed));
+      utterance.onend = () => resolve({ used: 'browser-fallback' });
+      utterance.onerror = () => resolve({ used: 'none', error: 'Browser speech synthesis unavailable.' });
+      window.speechSynthesis.speak(utterance);
+    });
+  }
+
+  return { used: 'none', error: 'No local TTS engine or Web Speech API available.' };
+}
+
+export interface SpeechRecognitionController {
+  stop: () => void;
+  engine: 'browser-stt' | 'whisper-unavailable';
+}
+
+interface BrowserSpeechRecognition {
+  lang: string;
+  interimResults: boolean;
+  maxAlternatives: number;
+  onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onerror: ((ev: { error: string }) => void) | null;
+  onend: (() => void) | null;
+  start: () => void;
+  stop: () => void;
+}
+
+export function startLocalDictation(callbacks: {
+  onTranscript: (text: string) => void;
+  onError: (msg: string) => void;
+  onEnd: () => void;
+}): SpeechRecognitionController | null {
+  if (typeof window === 'undefined') return null;
+
+  const w = window as unknown as {
+    SpeechRecognition?: new () => BrowserSpeechRecognition;
+    webkitSpeechRecognition?: new () => BrowserSpeechRecognition;
+  };
+
+  const Ctor = w.SpeechRecognition || w.webkitSpeechRecognition;
+  if (!Ctor) {
+    callbacks.onError(
+      'Local browser SpeechRecognition is unavailable. Configure a local Whisper.cpp server on port 9000 or type directly.',
+    );
+    callbacks.onEnd();
+    return null;
+  }
+
+  const recognition = new Ctor();
+  recognition.lang = 'en-US';
+  recognition.interimResults = false;
+  recognition.maxAlternatives = 1;
+
+  recognition.onresult = (event) => {
+    const first = event.results?.[0]?.[0]?.transcript;
+    if (first) {
+      callbacks.onTranscript(first);
+    }
+  };
+  recognition.onerror = (event) => {
+    callbacks.onError(`Dictation error: ${event.error}`);
+  };
+  recognition.onend = () => {
+    callbacks.onEnd();
+  };
+
+  try {
+    recognition.start();
+    return {
+      stop: () => recognition.stop(),
+      engine: 'browser-stt',
+    };
+  } catch (err) {
+    callbacks.onError(err instanceof Error ? err.message : 'Could not start microphone dictation.');
+    callbacks.onEnd();
+    return null;
+  }
+}

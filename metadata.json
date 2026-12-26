@@ -1,0 +1,6 @@
+{
+  "name": "Stage Framework",
+  "description": "A model-agnostic, local-first multi-agent orchestration studio featuring a Director, concurrent Friendbot windows, .rigforge character packages, MCP routing, and one-way stage state flow.",
+  "requestFramePermissions": ["microphone"],
+  "majorCapabilities": ["MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"]
+}
