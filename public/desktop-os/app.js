@@ -14,7 +14,16 @@
   let stageBg = 'dim-studio';
   let stageCustomBg = '';
   let spatialEnabled = true;
+  let turnMode = 'ducking';
   let duckingEnabled = true;
+  let captionsEnabled = true;
+  let stageBroadcastOpen = false;
+  let pttActive = false;
+  let pttRec = null;
+  let speechQueue = [];
+  let queueRunning = false;
+  let queueGen = 0;
+  let liveCaption = null; // { speakerName, accentHex, text, isInterim }
   const speakingState = new Map(); // windowId -> { startedAt, durationMs, timerId, text }
   let visemeRaf = null;
 
@@ -41,16 +50,71 @@
     return 'REST';
   }
 
-  function startAgentSpeech(win, char, text) {
-    if (win.muted) return;
+  function renderCaptions() {
+    const bar = document.getElementById('stage-captions-bar');
+    const body = document.getElementById('stage-captions-body');
+    const qCount = document.getElementById('stage-queue-count');
+    const stopBtn = document.getElementById('stage-stop-btn');
+    if (!bar || !body) return;
+    const show = viewMode === 'stage' && captionsEnabled && (liveCaption || pttActive || speechQueue.length > 0);
+    bar.hidden = !show;
+    if (!show) return;
+    if (liveCaption) {
+      const clean = String(liveCaption.text || '').replace(/\s+/g, ' ').trim();
+      const snippet = clean.length > 190 ? `…${clean.slice(clean.length - 188)}` : clean;
+      const speakerLabel = liveCaption.isInterim ? `${liveCaption.speakerName} (listening)` : liveCaption.speakerName;
+      body.innerHTML = `<strong style="color:${escapeHtml(liveCaption.accentHex || '#60a5fa')};margin-right:8px">${escapeHtml(speakerLabel)}</strong><span>${escapeHtml(snippet)}</span>`;
+    } else if (pttActive) {
+      body.textContent = 'Listening for voice cue…';
+    } else {
+      body.textContent = `${speechQueue.length} speakers queued`;
+    }
+    if (qCount) qCount.textContent = speechQueue.length > 0 ? `${speechQueue.length} queued` : '';
+    if (stopBtn) stopBtn.hidden = !(speechQueue.length > 0 || speakingState.size > 0);
+  }
+
+  function getQueuePos(windowId) {
+    const idx = speechQueue.findIndex((q) => q.windowId === windowId);
+    return idx >= 0 ? idx + 1 : 0;
+  }
+
+  function clearQueueAndStop() {
+    queueGen += 1;
+    queueRunning = false;
+    speechQueue = [];
+    speakingState.forEach((st, winId) => {
+      if (st && st.timerId) clearTimeout(st.timerId);
+      if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.stopChannel(winId);
+    });
+    speakingState.clear();
+    if ('speechSynthesis' in window) window.speechSynthesis.cancel();
+    liveCaption = null;
+    renderStageTiles();
+    renderCaptions();
+  }
+
+  function startAgentSpeech(win, char, text, onDone) {
+    if (win.muted) {
+      if (onDone) onDone();
+      return;
+    }
     const prev = speakingState.get(win.windowId);
     if (prev && prev.timerId) clearTimeout(prev.timerId);
     const line = String(text || char.appearance.idleMood || `${char.name} ready.`);
     const durationMs = Math.min(6000, Math.max(2200, line.length * 72));
     const startedAt = performance.now();
+    const habitat = (char.appearance && char.appearance.habitat) || {};
+    liveCaption = {
+      speakerName: char.name,
+      accentHex: habitat.accentHex || (char.appearance && char.appearance.accentColor) || '#60a5fa',
+      text: line,
+      isInterim: false,
+    };
     const timerId = setTimeout(() => {
       speakingState.delete(win.windowId);
       renderStageTiles();
+      renderCaptions();
+      if (onDone) onDone();
     }, durationMs);
     speakingState.set(win.windowId, { startedAt, durationMs, timerId, text: line });
 
@@ -64,6 +128,64 @@
 
     ensureVisemeLoop();
     renderStageTiles();
+    renderCaptions();
+  }
+
+  function pumpSpeechQueue(gen) {
+    if (queueRunning) return;
+    queueRunning = true;
+    const step = () => {
+      if (gen !== queueGen || speechQueue.length === 0) {
+        if (gen === queueGen) queueRunning = false;
+        renderStageTiles();
+        renderCaptions();
+        return;
+      }
+      const next = speechQueue.shift();
+      renderStageTiles();
+      renderCaptions();
+      const win = windows.find((w) => w.windowId === next.windowId);
+      const char = win ? findChar(win.characterId) : null;
+      if (!win || !char || win.muted) {
+        step();
+        return;
+      }
+      startAgentSpeech(win, char, next.text, () => {
+        if (gen === queueGen) step();
+      });
+    };
+    step();
+  }
+
+  function triggerBatchStageSpeech(items) {
+    const candidates = (items || windows.map((w) => {
+      const c = findChar(w.characterId);
+      const latest = [...w.messages].reverse().find((m) => m.role === 'agent');
+      return {
+        windowId: w.windowId,
+        role: c ? c.role : 'friendbot',
+        text: (latest && latest.text) || (c && c.appearance && c.appearance.idleMood) || 'Ready.',
+      };
+    })).filter((entry) => {
+      const win = windows.find((w) => w.windowId === entry.windowId);
+      return win && !win.muted;
+    });
+    if (candidates.length === 0) return;
+
+    if (turnMode === 'queue') {
+      const directors = candidates.filter((c) => c.role === 'director');
+      const others = candidates.filter((c) => c.role !== 'director');
+      clearQueueAndStop();
+      speechQueue = [...directors, ...others];
+      pumpSpeechQueue(queueGen);
+      return;
+    }
+
+    candidates.forEach((entry) => {
+      const win = windows.find((w) => w.windowId === entry.windowId);
+      const char = win ? findChar(win.characterId) : null;
+      if (win && char) startAgentSpeech(win, char, entry.text);
+    });
   }
 
   function stopAgentSpeech(windowId) {
@@ -71,7 +193,9 @@
     const st = speakingState.get(windowId);
     if (st && st.timerId) clearTimeout(st.timerId);
     speakingState.delete(windowId);
+    speechQueue = speechQueue.filter((q) => q.windowId !== windowId);
     renderStageTiles();
+    renderCaptions();
   }
 
   function ensureVisemeLoop() {
@@ -135,11 +259,13 @@
     const winLayer = document.getElementById('windows-layer');
     const toggleBtn = document.getElementById('stage-mode-btn');
     const controls = document.getElementById('stage-mode-controls');
+    const taskbar = document.querySelector('.taskbar');
     const inStage = viewMode === 'stage';
 
     if (overlay) overlay.hidden = !inStage;
     if (winLayer) winLayer.hidden = inStage;
     if (controls) controls.hidden = !inStage;
+    if (taskbar) taskbar.setAttribute('data-view-mode', viewMode);
     if (toggleBtn) {
       toggleBtn.textContent = inStage ? 'Text View' : 'Stage View';
       toggleBtn.setAttribute('aria-pressed', String(inStage));
@@ -147,11 +273,31 @@
 
     if (inStage) {
       applyStageBg();
+      syncStageBroadcastTargets();
       renderStageTiles();
+      renderCaptions();
       ensureVisemeLoop();
     } else {
+      const bar = document.getElementById('stage-broadcast-bar');
+      if (bar) bar.hidden = true;
+      stageBroadcastOpen = false;
       renderWindows();
     }
+  }
+
+  function syncStageBroadcastTargets() {
+    const sel = document.getElementById('stage-broadcast-target');
+    if (!sel) return;
+    const prev = sel.value || 'all';
+    sel.innerHTML =
+      '<option value="all">All Agents</option>' +
+      windows
+        .map((w) => {
+          const c = findChar(w.characterId);
+          return c ? `<option value="${escapeHtml(w.windowId)}">${escapeHtml(c.name)}</option>` : '';
+        })
+        .join('');
+    sel.value = prev;
   }
 
   function renderStageTiles() {
@@ -181,6 +327,7 @@
       const idle = app.idleAnimation || 'breathing';
       const speaking = !win.muted && speakingState.has(win.windowId);
       const ducked = Boolean(speaking && directorSpeaking && char.role !== 'director');
+      const qPos = getQueuePos(win.windowId);
       const mix = window.FriendBotAudioMixer
         ? window.FriendBotAudioMixer.computeSpatialMix({ x: win.x, y: win.y, w: win.w, h: win.h }, viewport)
         : { pan: 0, gain: 1 };
@@ -194,6 +341,7 @@
       tile.dataset.stageWin = win.windowId;
       tile.dataset.speaking = speaking ? 'true' : 'false';
       tile.dataset.ducked = ducked ? 'true' : 'false';
+      tile.dataset.queuePos = String(qPos);
       tile.dataset.pan = String(mix.pan);
       tile.dataset.gain = String(mix.gain);
       tile.dataset.viseme = 'REST';
@@ -205,7 +353,7 @@
       tile.style.zIndex = String(win.z);
       tile.style.background = habitat.backgroundCss;
       tile.style.setProperty('--tile-accent', habitat.accentHex);
-      tile.style.borderColor = speaking ? habitat.accentHex : `${habitat.accentHex}77`;
+      tile.style.borderColor = speaking ? habitat.accentHex : qPos > 0 ? `${habitat.accentHex}AA` : `${habitat.accentHex}77`;
       tile.style.boxShadow = speaking
         ? `0 0 0 1px ${habitat.accentHex}, 0 0 28px ${habitat.accentHex}${ducked ? '33' : '55'}`
         : `0 10px 30px rgba(0,0,0,0.45), 0 0 16px ${habitat.accentHex}22`;
@@ -228,7 +376,7 @@
       tile.innerHTML = `
         <div class="stage-tile-header">
           <span data-stage-habitat>${escapeHtml(habitat.label)}${panLabel ? ` · ${escapeHtml(panLabel)}` : ''}</span>
-          <span data-stage-status>${speaking ? (ducked ? 'Ducked' : 'Speaking') : escapeHtml(idle)}</span>
+          <span data-stage-status>${speaking ? (ducked ? 'Ducked' : 'Speaking') : qPos > 0 ? `Queued #${qPos}` : escapeHtml(idle)}</span>
         </div>
         <div class="stage-tile-body">
           <div class="stage-avatar-rig ${bodyIdle}">
@@ -259,7 +407,14 @@
 
       tile.querySelector('[data-st-act="speak"]')?.addEventListener('click', (e) => {
         e.stopPropagation();
-        startAgentSpeech(win, char, speechSample);
+        if (turnMode === 'queue' && (queueRunning || speakingState.size > 0)) {
+          speechQueue.push({ windowId: win.windowId, role: char.role, text: speechSample });
+          renderStageTiles();
+          renderCaptions();
+          if (!queueRunning) pumpSpeechQueue(queueGen);
+        } else {
+          startAgentSpeech(win, char, speechSample);
+        }
       });
 
       tile.querySelector('[data-st-act="mute"]')?.addEventListener('click', (e) => {
@@ -1084,6 +1239,15 @@
       reader.readAsDataURL(file);
     });
 
+    document.getElementById('stage-turn-mode-select')?.addEventListener('change', (e) => {
+      turnMode = e.target.value;
+      duckingEnabled = turnMode === 'ducking';
+      if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setDuckingEnabled(duckingEnabled);
+      if (turnMode !== 'queue') speechQueue = [];
+      renderStageTiles();
+      renderCaptions();
+    });
+
     document.getElementById('stage-spatial-btn')?.addEventListener('click', (e) => {
       spatialEnabled = !spatialEnabled;
       e.currentTarget.classList.toggle('active', spatialEnabled);
@@ -1092,23 +1256,157 @@
       renderStageTiles();
     });
 
-    document.getElementById('stage-ducking-btn')?.addEventListener('click', (e) => {
-      duckingEnabled = !duckingEnabled;
-      e.currentTarget.classList.toggle('active', duckingEnabled);
-      e.currentTarget.setAttribute('aria-pressed', String(duckingEnabled));
-      if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setDuckingEnabled(duckingEnabled);
-      renderStageTiles();
+    document.getElementById('stage-cc-btn')?.addEventListener('click', (e) => {
+      captionsEnabled = !captionsEnabled;
+      e.currentTarget.classList.toggle('active-emerald', captionsEnabled);
+      e.currentTarget.setAttribute('aria-pressed', String(captionsEnabled));
+      renderCaptions();
+    });
+
+    const toggleStageBroadcast = (force) => {
+      stageBroadcastOpen = typeof force === 'boolean' ? force : !stageBroadcastOpen;
+      const bar = document.getElementById('stage-broadcast-bar');
+      const btn = document.getElementById('stage-broadcast-btn');
+      if (bar) bar.hidden = !stageBroadcastOpen;
+      if (btn) {
+        btn.classList.toggle('active', stageBroadcastOpen);
+        btn.setAttribute('aria-pressed', String(stageBroadcastOpen));
+      }
+      if (stageBroadcastOpen) {
+        syncStageBroadcastTargets();
+        document.getElementById('stage-broadcast-text')?.focus();
+      }
+    };
+
+    document.getElementById('stage-broadcast-btn')?.addEventListener('click', () => toggleStageBroadcast());
+    document.getElementById('stage-broadcast-close')?.addEventListener('click', () => toggleStageBroadcast(false));
+
+    const dispatchFromStageBar = async (mode) => {
+      const input = document.getElementById('stage-broadcast-text');
+      const targetSel = document.getElementById('stage-broadcast-target');
+      const notice = document.getElementById('stage-ptt-notice');
+      const text = input ? input.value.trim() : '';
+      if (!text) return;
+      input.value = '';
+      if (notice) notice.hidden = true;
+      const target = targetSel ? targetSel.value : 'all';
+      if (mode === 'broadcast') {
+        activeBroadcast = text;
+        renderBroadcast();
+        persist();
+      }
+      toggleStageBroadcast(false);
+      liveCaption = {
+        speakerName: mode === 'broadcast' ? 'Director Cue' : 'You',
+        accentHex: theme.accent,
+        text,
+        isInterim: false,
+      };
+      renderCaptions();
+
+      const targets = windows.filter((w) => target === 'all' || w.windowId === target);
+      const replies = [];
+      for (const win of targets) {
+        const char = findChar(win.characterId);
+        if (!char) continue;
+        await sendMessageToWindow(win, text, mode === 'broadcast');
+        const last = [...win.messages].reverse().find((m) => m.role === 'agent');
+        if (last) {
+          replies.push({ windowId: win.windowId, role: char.role, text: last.text });
+        }
+      }
+      if (viewMode === 'stage' && replies.length > 0) {
+        triggerBatchStageSpeech(replies);
+      }
+    };
+
+    document.getElementById('stage-broadcast-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      void dispatchFromStageBar('broadcast');
+    });
+    document.getElementById('stage-ask-btn')?.addEventListener('click', () => {
+      void dispatchFromStageBar('prompt');
+    });
+    document.getElementById('stage-stop-btn')?.addEventListener('click', () => clearQueueAndStop());
+
+    const setPttUi = (on) => {
+      pttActive = on;
+      const btn = document.getElementById('stage-ptt-btn');
+      if (btn) {
+        btn.classList.toggle('active-danger', on);
+        btn.setAttribute('aria-pressed', String(on));
+        btn.textContent = on ? 'Listening' : 'Talk';
+      }
+      renderCaptions();
+    };
+
+    const stopStandalonePtt = () => {
+      if (pttRec) {
+        try { pttRec.stop(); } catch { /* ignore */ }
+        pttRec = null;
+      }
+      setPttUi(false);
+    };
+
+    const startStandalonePtt = () => {
+      if (pttActive || viewMode !== 'stage') return;
+      const SR = window.SpeechRecognition || window.webkitSpeechRecognition;
+      const notice = document.getElementById('stage-ptt-notice');
+      if (!SR) {
+        if (notice) {
+          notice.hidden = false;
+          notice.textContent = 'Browser speech recognition unavailable here. Type a cue below or connect Whisper.cpp.';
+        }
+        toggleStageBroadcast(true);
+        return;
+      }
+      const rec = new SR();
+      rec.interimResults = true;
+      rec.onresult = (ev) => {
+        const transcript = ev.results?.[0]?.[0]?.transcript || '';
+        liveCaption = { speakerName: 'You', accentHex: '#ef4444', text: transcript, isInterim: true };
+        renderCaptions();
+        if (ev.results?.[0]?.isFinal && transcript.trim()) {
+          const inp = document.getElementById('stage-broadcast-text');
+          if (inp) inp.value = transcript.trim();
+          void dispatchFromStageBar('prompt');
+        }
+      };
+      rec.onerror = () => {
+        stopStandalonePtt();
+        toggleStageBroadcast(true);
+      };
+      rec.onend = () => stopStandalonePtt();
+      pttRec = rec;
+      liveCaption = { speakerName: 'You', accentHex: '#ef4444', text: 'Listening… release Space or click Talk.', isInterim: true };
+      setPttUi(true);
+      try { rec.start(); } catch { stopStandalonePtt(); }
+    };
+
+    document.getElementById('stage-ptt-btn')?.addEventListener('click', () => {
+      if (pttActive) stopStandalonePtt();
+      else startStandalonePtt();
+    });
+
+    window.addEventListener('keydown', (e) => {
+      if (viewMode !== 'stage' || e.code !== 'Space' || e.repeat) return;
+      const tag = (e.target && e.target.tagName ? e.target.tagName : '').toLowerCase();
+      if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button') return;
+      if (e.ctrlKey || e.metaKey || e.altKey) return;
+      const menu = document.getElementById('command-menu');
+      if (menu && !menu.hidden) return;
+      e.preventDefault();
+      if (!pttActive) startStandalonePtt();
+    });
+    window.addEventListener('keyup', (e) => {
+      if (viewMode === 'stage' && e.code === 'Space' && pttActive) {
+        e.preventDefault();
+        stopStandalonePtt();
+      }
     });
 
     document.getElementById('stage-speak-all-btn')?.addEventListener('click', () => {
-      windows.forEach((win) => {
-        if (win.muted) return;
-        const char = findChar(win.characterId);
-        if (!char) return;
-        const latestAgentMsg = [...win.messages].reverse().find((m) => m.role === 'agent');
-        const line = (latestAgentMsg && latestAgentMsg.text) || char.appearance.idleMood;
-        startAgentSpeech(win, char, line);
-      });
+      triggerBatchStageSpeech();
     });
 
     // Close Command Center on desktop click outside

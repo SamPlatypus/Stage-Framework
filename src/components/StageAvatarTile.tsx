@@ -22,6 +22,7 @@ interface StageAvatarTileProps {
   spatialMix?: SpatialMix;
   spatialEnabled?: boolean;
   isDucked?: boolean;
+  queuePosition?: number;
   isFocused: boolean;
   onFocus: () => void;
   onStartDrag: (e: ReactPointerEvent<HTMLDivElement>) => void;
@@ -38,6 +39,7 @@ export function StageAvatarTile({
   spatialMix,
   spatialEnabled = true,
   isDucked = false,
+  queuePosition = 0,
   isFocused,
   onFocus,
   onStartDrag,
@@ -119,6 +121,7 @@ export function StageAvatarTile({
       data-pan={spatialMix ? String(spatialMix.pan) : '0'}
       data-gain={spatialMix ? String(spatialMix.gain) : '1'}
       data-ducked={isDucked ? 'true' : 'false'}
+      data-queue-pos={String(queuePosition)}
       aria-label={`${character.name} stage tile`}
       onPointerDown={onFocus}
       className="group flex flex-col overflow-hidden rounded-2xl border bg-[#0E131B] text-slate-100 transition-shadow duration-200 max-md:!static max-md:!h-[300px] max-md:!w-full md:absolute"
@@ -132,9 +135,11 @@ export function StageAvatarTile({
         opacity: isDucked ? 0.76 : 1,
         borderColor: speakingActive
           ? habitat.accentHex
-          : isFocused
-            ? `${habitat.accentHex}CC`
-            : `${habitat.accentHex}66`,
+          : queuePosition > 0
+            ? `${habitat.accentHex}AA`
+            : isFocused
+              ? `${habitat.accentHex}CC`
+              : `${habitat.accentHex}66`,
         boxShadow: speakingActive
           ? `0 0 0 1px ${habitat.accentHex}, 0 0 ${Math.round(24 + amplitude * 22)}px ${habitat.accentHex}${isDucked ? '33' : '66'}`
           : `0 10px 34px rgba(0,0,0,0.45), 0 0 18px ${habitat.accentHex}20`,
@@ -154,7 +159,9 @@ export function StageAvatarTile({
             ? isDucked
               ? `Ducked · ${activeViseme.code}`
               : `Speaking · ${activeViseme.code}`
-            : idleKind}
+            : queuePosition > 0
+              ? `Queued #${queuePosition}`
+              : idleKind}
         </span>
       </div>
 

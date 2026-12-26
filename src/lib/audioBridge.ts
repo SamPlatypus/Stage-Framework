@@ -160,8 +160,12 @@ export interface SpeechRecognitionController {
 interface BrowserSpeechRecognition {
   lang: string;
   interimResults: boolean;
+  continuous?: boolean;
   maxAlternatives: number;
-  onresult: ((ev: { results: ArrayLike<ArrayLike<{ transcript: string }>> }) => void) | null;
+  onresult: ((ev: {
+    resultIndex?: number;
+    results: ArrayLike<ArrayLike<{ transcript: string }> & { isFinal?: boolean }>;
+  }) => void) | null;
   onerror: ((ev: { error: string }) => void) | null;
   onend: (() => void) | null;
   start: () => void;
@@ -170,8 +174,11 @@ interface BrowserSpeechRecognition {
 
 export function startLocalDictation(callbacks: {
   onTranscript: (text: string) => void;
+  onInterim?: (text: string) => void;
   onError: (msg: string) => void;
   onEnd: () => void;
+  interimResults?: boolean;
+  continuous?: boolean;
 }): SpeechRecognitionController | null {
   if (typeof window === 'undefined') return null;
 
@@ -191,19 +198,40 @@ export function startLocalDictation(callbacks: {
 
   const recognition = new Ctor();
   recognition.lang = 'en-US';
-  recognition.interimResults = false;
+  recognition.interimResults = Boolean(callbacks.interimResults || callbacks.onInterim);
+  recognition.continuous = Boolean(callbacks.continuous);
   recognition.maxAlternatives = 1;
 
+  let accumulatedFinal = '';
+
   recognition.onresult = (event) => {
-    const first = event.results?.[0]?.[0]?.transcript;
-    if (first) {
-      callbacks.onTranscript(first);
+    const startIdx = event.resultIndex ?? 0;
+    let interim = '';
+    for (let i = startIdx; i < event.results.length; i += 1) {
+      const result = event.results[i];
+      const text = result?.[0]?.transcript || '';
+      if (!text) continue;
+      if (result.isFinal || !recognition.interimResults) {
+        accumulatedFinal = accumulatedFinal ? `${accumulatedFinal} ${text}`.trim() : text.trim();
+        if (!recognition.continuous) {
+          callbacks.onTranscript(text.trim());
+        }
+      } else {
+        interim += `${text} `;
+      }
+    }
+    const combined = `${accumulatedFinal} ${interim}`.trim();
+    if (callbacks.onInterim && combined) {
+      callbacks.onInterim(combined);
     }
   };
   recognition.onerror = (event) => {
     callbacks.onError(`Dictation error: ${event.error}`);
   };
   recognition.onend = () => {
+    if (recognition.continuous && accumulatedFinal) {
+      callbacks.onTranscript(accumulatedFinal);
+    }
     callbacks.onEnd();
   };
 

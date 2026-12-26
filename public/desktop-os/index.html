@@ -53,7 +53,36 @@
           aria-label="Stage View Avatar Gallery"
           hidden
         >
+          <!-- Docked Top Stage Broadcast Composer -->
+          <div id="stage-broadcast-bar" class="stage-broadcast-bar" role="region" aria-label="Stage broadcast composer" hidden>
+            <form id="stage-broadcast-form" class="stage-broadcast-form">
+              <select id="stage-broadcast-target" class="stage-bg-select" aria-label="Broadcast target">
+                <option value="all">All Agents</option>
+              </select>
+              <input
+                type="text"
+                id="stage-broadcast-text"
+                class="stage-broadcast-input"
+                placeholder="Send a live cue or question to the stage…"
+                aria-label="Stage broadcast message"
+              />
+              <button type="submit" class="primary-btn mini-btn-pad">Broadcast</button>
+              <button type="button" id="stage-ask-btn" class="secondary-btn mini-btn-pad">Ask</button>
+              <button type="button" id="stage-broadcast-close" class="icon-btn" aria-label="Close broadcast bar">✕</button>
+            </form>
+            <p id="stage-ptt-notice" class="stage-ptt-notice" role="status" hidden></p>
+          </div>
+
           <div id="stage-tiles-layer" class="stage-tiles-layer"></div>
+
+          <!-- Docked Single-Line Live Captions Subtitle Strip -->
+          <div id="stage-captions-bar" class="stage-captions-bar" role="status" aria-live="polite" hidden>
+            <div id="stage-captions-body" class="stage-captions-body"></div>
+            <div class="stage-captions-meta">
+              <span id="stage-queue-count" class="mono"></span>
+              <button type="button" id="stage-stop-btn" class="mini-btn" hidden>Stop</button>
+            </div>
+          </div>
         </div>
 
         <!-- Active Broadcast Banner (floating read-only cue) -->
@@ -255,8 +284,15 @@
             Image
             <input type="file" id="stage-bg-file" accept="image/*" hidden />
           </label>
+          <select id="stage-turn-mode-select" class="stage-bg-select" aria-label="Turn-taking mode">
+            <option value="ducking">Ducking</option>
+            <option value="free-for-all">Free-for-All</option>
+            <option value="queue">Queue</option>
+          </select>
           <button type="button" id="stage-spatial-btn" class="mini-btn stage-toggle-btn active" aria-pressed="true" title="Pan voices left-to-right by tile position">Spatial</button>
-          <button type="button" id="stage-ducking-btn" class="mini-btn stage-toggle-btn active" aria-pressed="true" title="Lower FriendBot volume while the Director speaks">Ducking</button>
+          <button type="button" id="stage-cc-btn" class="mini-btn stage-toggle-btn active-emerald" aria-pressed="true" title="Toggle live captions subtitle bar">CC</button>
+          <button type="button" id="stage-ptt-btn" class="mini-btn stage-ptt-btn" aria-pressed="false" title="Push to talk (or hold Space)">Talk</button>
+          <button type="button" id="stage-broadcast-btn" class="mini-btn stage-ptt-btn" aria-pressed="false" title="Broadcast a cue to all mounted agents">Broadcast</button>
           <button type="button" id="stage-speak-all-btn" class="mini-btn">Speak All</button>
         </div>
 

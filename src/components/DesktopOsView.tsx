@@ -32,6 +32,18 @@ import {
   type SpeechRecognitionController,
 } from '../lib/audioBridge';
 import { computeSpatialMix, type SpatialMix } from '../lib/spatialAudio';
+import {
+  buildOrderedSpeechQueue,
+  dequeueNextSpeaker,
+  enqueueSpeaker,
+  formatCaptionSubtitle,
+  getQueuePosition,
+  isDuckingActiveForTurnMode,
+  shouldHandleStageSpaceKey,
+  type CaptionEntry,
+  type SpeechQueueItem,
+  type TurnTakingMode,
+} from '../lib/stageDirecting';
 import { generateLocalLaunchScript } from '../lib/stageEngine';
 import type {
   LocalServicesConfig,
@@ -152,15 +164,28 @@ interface DesktopOsViewProps {
   services: LocalServicesConfig;
   isDispatching: boolean;
   onToggleThemeMode: (mode: 'light' | 'dark') => void;
-  onDispatchPrompt: (text: string, mode: 'prompt' | 'broadcast', targetWindowId: 'all' | string) => void;
+  onDispatchPrompt: (
+    text: string,
+    mode: 'prompt' | 'broadcast',
+    targetWindowId: 'all' | string,
+  ) => Promise<
+    Array<{
+      windowId: string;
+      characterId: string;
+      name: string;
+      role: 'director' | 'friendbot';
+      text: string;
+    }>
+  >;
   onToggleMute: (windowId: string) => void;
   onSpeak: (
     windowId: string,
     text: string,
     allowSimultaneous?: boolean,
     spatial?: { pan: number; gain: number },
-  ) => void;
+  ) => Promise<void>;
   onSpeakAll: (spatialByWindow?: Record<string, { pan: number; gain: number }>) => void;
+  onStopAllSpeech: () => void;
   onRemoveWindow: (windowId: string) => void;
   onMountCharacter: (characterId: string) => void;
   onUpdateCharacter: (char: RigForgeCharacter) => void;
@@ -182,6 +207,7 @@ export function DesktopOsView({
   onToggleMute,
   onSpeak,
   onSpeakAll,
+  onStopAllSpeech,
   onRemoveWindow,
   onMountCharacter,
   onUpdateCharacter,
@@ -237,16 +263,44 @@ export function DesktopOsView({
       return true;
     }
   });
-  const [duckingEnabled, setDuckingEnabled] = useState<boolean>(() => {
+  const [turnMode, setTurnMode] = useState<TurnTakingMode>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(STAGE_VIEW_KEY) || '{}') as {
+        turnMode?: TurnTakingMode;
         duckingEnabled?: boolean;
       };
-      return saved.duckingEnabled ?? true;
+      if (saved.turnMode === 'free-for-all' || saved.turnMode === 'ducking' || saved.turnMode === 'queue') {
+        return saved.turnMode;
+      }
+      if (saved.duckingEnabled === false) return 'free-for-all';
+      return 'ducking';
+    } catch {
+      return 'ducking';
+    }
+  });
+  const duckingEnabled = isDuckingActiveForTurnMode(turnMode);
+  const [captionsEnabled, setCaptionsEnabled] = useState<boolean>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STAGE_VIEW_KEY) || '{}') as {
+        captionsEnabled?: boolean;
+      };
+      return saved.captionsEnabled ?? true;
     } catch {
       return true;
     }
   });
+  const [stageBroadcastOpen, setStageBroadcastOpen] = useState(false);
+  const [stageBroadcastDraft, setStageBroadcastDraft] = useState('');
+  const [stageBroadcastTarget, setStageBroadcastTarget] = useState<'all' | string>('all');
+  const [speechQueue, setSpeechQueue] = useState<SpeechQueueItem[]>([]);
+  const speechQueueRef = useRef<SpeechQueueItem[]>([]);
+  const queueRunningRef = useRef(false);
+  const queueGenRef = useRef(0);
+  const [liveCaption, setLiveCaption] = useState<CaptionEntry | null>(null);
+  const [pttActive, setPttActive] = useState(false);
+  const [pttNotice, setPttNotice] = useState<string | null>(null);
+  const pttCtrlRef = useRef<SpeechRecognitionController | null>(null);
+  const pttTranscriptRef = useRef('');
   const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
     width: 1020,
     height: 680,
@@ -254,15 +308,19 @@ export function DesktopOsView({
   const [customBgOpen, setCustomBgOpen] = useState(false);
 
   useEffect(() => {
+    speechQueueRef.current = speechQueue;
+  }, [speechQueue]);
+
+  useEffect(() => {
     try {
       localStorage.setItem(
         STAGE_VIEW_KEY,
-        JSON.stringify({ stageBg, stageCustomBg, spatialEnabled, duckingEnabled }),
+        JSON.stringify({ stageBg, stageCustomBg, spatialEnabled, turnMode, captionsEnabled }),
       );
     } catch {
       // ignore storage quota errors
     }
-  }, [stageBg, stageCustomBg, spatialEnabled, duckingEnabled]);
+  }, [stageBg, stageCustomBg, spatialEnabled, turnMode, captionsEnabled]);
 
   useEffect(() => {
     setStageSpatialEnabled(spatialEnabled);
@@ -624,6 +682,312 @@ export function DesktopOsView({
   const charById = new Map(characters.map((c) => [c.id, c]));
   const totalTokens = events.reduce((acc, ev) => acc + Math.max(4, Math.round(ev.text.length / 4)), 0);
   const visibleCount = windows.filter((w) => !boundsMap[w.windowId]?.minimized).length;
+
+  const getSpatialForWindow = (windowId: string, idx = 0): SpatialMix => {
+    const b = boundsMap[windowId] ?? {
+      x: 92 + (idx % 2) * 480,
+      y: 16 + Math.floor(idx / 2) * 290,
+      w: 440,
+      h: 270,
+    };
+    return computeSpatialMix({ x: b.x, y: b.y, w: b.w, h: b.h }, stageSize);
+  };
+
+  const clearQueueAndStop = () => {
+    queueGenRef.current += 1;
+    queueRunningRef.current = false;
+    speechQueueRef.current = [];
+    setSpeechQueue([]);
+    onStopAllSpeech();
+    setLiveCaption(null);
+  };
+
+  const pumpSpeechQueue = async (gen: number) => {
+    if (queueRunningRef.current) return;
+    queueRunningRef.current = true;
+    try {
+      while (gen === queueGenRef.current && speechQueueRef.current.length > 0) {
+        const { next, rest } = dequeueNextSpeaker(speechQueueRef.current);
+        if (!next) break;
+        speechQueueRef.current = rest;
+        setSpeechQueue(rest);
+
+        const win = windows.find((w) => w.windowId === next.windowId);
+        const char = win ? charById.get(win.characterId) : null;
+        if (!win || !char || win.muted) continue;
+
+        setLiveCaption({
+          windowId: win.windowId,
+          speakerName: char.name,
+          role: char.role,
+          accentHex: char.appearance.habitat?.accentHex ?? osTheme.accent,
+          text: next.text,
+          updatedAt: Date.now(),
+        });
+
+        await onSpeak(win.windowId, next.text, false, { pan: next.pan, gain: next.gain });
+      }
+    } finally {
+      if (gen === queueGenRef.current) {
+        queueRunningRef.current = false;
+      }
+    }
+  };
+
+  const triggerStageLine = (
+    win: WindowRuntime,
+    char: RigForgeCharacter,
+    text: string,
+    spatial: SpatialMix,
+  ) => {
+    if (win.muted) return;
+    const item: SpeechQueueItem = {
+      windowId: win.windowId,
+      name: char.name,
+      role: char.role,
+      text,
+      pan: spatial.pan,
+      gain: spatial.gain,
+      enqueuedAt: Date.now(),
+    };
+
+    if (turnMode === 'queue') {
+      const alreadySpeaking = windows.some((w) => w.speaking && !w.muted);
+      if (queueRunningRef.current || alreadySpeaking) {
+        const nextQueue = enqueueSpeaker(speechQueueRef.current, item);
+        speechQueueRef.current = nextQueue;
+        setSpeechQueue(nextQueue);
+        if (!queueRunningRef.current) {
+          void pumpSpeechQueue(queueGenRef.current);
+        }
+        return;
+      }
+      queueGenRef.current += 1;
+      speechQueueRef.current = [item];
+      setSpeechQueue([item]);
+      void pumpSpeechQueue(queueGenRef.current);
+      return;
+    }
+
+    setLiveCaption({
+      windowId: win.windowId,
+      speakerName: char.name,
+      role: char.role,
+      accentHex: char.appearance.habitat?.accentHex ?? osTheme.accent,
+      text,
+      updatedAt: Date.now(),
+    });
+    void onSpeak(win.windowId, text, true, { pan: spatial.pan, gain: spatial.gain });
+  };
+
+  const triggerStageBatchSpeech = (
+    items?: Array<{ windowId: string; name: string; role: 'director' | 'friendbot'; text: string }>,
+  ) => {
+    const candidates: SpeechQueueItem[] = (
+      items
+        ? items
+        : windows.map((win) => {
+            const char = charById.get(win.characterId);
+            const latest = [...events]
+              .reverse()
+              .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
+            return {
+              windowId: win.windowId,
+              name: char?.name ?? 'Agent',
+              role: char?.role ?? 'friendbot',
+              text: latest?.text || char?.appearance.idleMood || 'Standing by.',
+            };
+          })
+    )
+      .filter((entry) => {
+        const win = windows.find((w) => w.windowId === entry.windowId);
+        return Boolean(win && !win.muted);
+      })
+      .map((entry, idx) => {
+        const mix = getSpatialForWindow(entry.windowId, idx);
+        return {
+          windowId: entry.windowId,
+          name: entry.name,
+          role: entry.role,
+          text: entry.text,
+          pan: mix.pan,
+          gain: mix.gain,
+          enqueuedAt: Date.now(),
+        };
+      });
+
+    if (candidates.length === 0) return;
+
+    if (turnMode === 'queue') {
+      const ordered = buildOrderedSpeechQueue(candidates);
+      queueGenRef.current += 1;
+      queueRunningRef.current = false;
+      onStopAllSpeech();
+      speechQueueRef.current = ordered;
+      setSpeechQueue(ordered);
+      void pumpSpeechQueue(queueGenRef.current);
+      return;
+    }
+
+    const spatialMap: Record<string, { pan: number; gain: number }> = {};
+    candidates.forEach((c) => {
+      spatialMap[c.windowId] = { pan: c.pan, gain: c.gain };
+    });
+    const lead = candidates.find((c) => c.role === 'director') ?? candidates[0];
+    const leadWin = windows.find((w) => w.windowId === lead.windowId);
+    const leadChar = leadWin ? charById.get(leadWin.characterId) : null;
+    setLiveCaption({
+      windowId: lead.windowId,
+      speakerName: lead.name,
+      role: lead.role,
+      accentHex: leadChar?.appearance.habitat?.accentHex ?? osTheme.accent,
+      text: lead.text,
+      updatedAt: Date.now(),
+    });
+    if (items) {
+      candidates.forEach((c) => {
+        void onSpeak(c.windowId, c.text, true, { pan: c.pan, gain: c.gain });
+      });
+    } else {
+      onSpeakAll(spatialMap);
+    }
+  };
+
+  const handleStageBroadcastSubmit = async (
+    text: string,
+    mode: 'broadcast' | 'prompt',
+    target: 'all' | string,
+  ) => {
+    const clean = text.trim();
+    if (!clean || isDispatching) return;
+    setPttNotice(null);
+    setStageBroadcastDraft('');
+    setStageBroadcastOpen(false);
+    setLiveCaption({
+      windowId: 'user',
+      speakerName: mode === 'broadcast' ? 'Director Cue' : 'You',
+      role: 'user',
+      accentHex: osTheme.accent,
+      text: clean,
+      updatedAt: Date.now(),
+    });
+    const replies = await onDispatchPrompt(clean, mode, target);
+    if (viewMode === 'stage' && replies.length > 0) {
+      triggerStageBatchSpeech(replies);
+    }
+  };
+
+  const stopPtt = () => {
+    const ctrl = pttCtrlRef.current;
+    pttCtrlRef.current = null;
+    setPttActive(false);
+    if (ctrl) {
+      ctrl.stop();
+    }
+  };
+
+  const startPtt = () => {
+    if (pttActive || viewMode !== 'stage') return;
+    setPttNotice(null);
+    pttTranscriptRef.current = '';
+    setPttActive(true);
+    setLiveCaption({
+      windowId: 'user',
+      speakerName: 'You',
+      role: 'user',
+      accentHex: '#ef4444',
+      text: 'Listening… release Space or click Talk to send.',
+      isInterim: true,
+      updatedAt: Date.now(),
+    });
+
+    const ctrl = startLocalDictation({
+      interimResults: true,
+      continuous: true,
+      onInterim: (interimText) => {
+        pttTranscriptRef.current = interimText;
+        setLiveCaption({
+          windowId: 'user',
+          speakerName: 'You',
+          role: 'user',
+          accentHex: '#ef4444',
+          text: interimText,
+          isInterim: true,
+          updatedAt: Date.now(),
+        });
+      },
+      onTranscript: (finalText) => {
+        const clean = finalText.trim();
+        pttTranscriptRef.current = '';
+        if (clean) {
+          void handleStageBroadcastSubmit(clean, 'prompt', stageBroadcastTarget);
+        }
+      },
+      onError: (msg) => {
+        setPttActive(false);
+        pttCtrlRef.current = null;
+        setLiveCaption(null);
+        setPttNotice(msg);
+        setStageBroadcastOpen(true);
+      },
+      onEnd: () => {
+        setPttActive(false);
+        pttCtrlRef.current = null;
+      },
+    });
+
+    if (ctrl) {
+      pttCtrlRef.current = ctrl;
+    } else {
+      setPttActive(false);
+    }
+  };
+
+  // Global Space key Push-to-Talk in Stage Mode
+  useEffect(() => {
+    if (viewMode !== 'stage') return;
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (e.code !== 'Space' || e.repeat) return;
+      const target = e.target as HTMLElement | null;
+      if (
+        !shouldHandleStageSpaceKey(
+          target?.tagName,
+          Boolean(target?.isContentEditable),
+          e.ctrlKey || e.metaKey || e.altKey,
+          menuOpen || customBgOpen,
+        )
+      ) {
+        return;
+      }
+      e.preventDefault();
+      if (!pttActive) {
+        startPtt();
+      }
+    };
+
+    const handleKeyUp = (e: KeyboardEvent) => {
+      if (e.code !== 'Space') return;
+      if (pttActive) {
+        e.preventDefault();
+        stopPtt();
+      }
+    };
+
+    window.addEventListener('keydown', handleKeyDown);
+    window.addEventListener('keyup', handleKeyUp);
+    return () => {
+      window.removeEventListener('keydown', handleKeyDown);
+      window.removeEventListener('keyup', handleKeyUp);
+    };
+  });
+
+  // Stop PTT cleanly when exiting Stage View
+  useEffect(() => {
+    if (viewMode !== 'stage' && pttCtrlRef.current) {
+      stopPtt();
+    }
+  }, [viewMode]);
 
   const isRetro = osTheme.style === 'retro';
   const isGlass = osTheme.style === 'glass';
@@ -1037,80 +1401,218 @@ export function DesktopOsView({
             data-stage-bg={stageBg}
             role="region"
             aria-label="Stage View Avatar Gallery"
-            className="anim-stage-enter absolute inset-0 z-[700] overflow-y-auto md:overflow-hidden"
+            className="anim-stage-enter absolute inset-0 z-[700] flex flex-col overflow-hidden"
             style={getStageBackgroundStyle(stageBg, stageCustomBg)}
           >
-            {/* Subtle top label so users know layout is preserved */}
-            {windows.length === 0 ? (
-              <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-slate-300">
-                <p className="text-sm font-medium">No agents currently mounted on stage.</p>
-                <button
-                  type="button"
-                  onClick={() => setViewMode('text')}
-                  className="rounded-lg border border-slate-600 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+            {/* Docked Top Stage Broadcast Composer (auto-closes on submit, never covers portraits) */}
+            {stageBroadcastOpen && (
+              <div
+                data-testid="stage-broadcast-bar"
+                role="region"
+                aria-label="Stage broadcast composer"
+                className="relative z-[940] shrink-0 border-b border-slate-700/80 bg-slate-950/95 px-3 py-2 text-xs text-slate-100 backdrop-blur-xl sm:px-4"
+              >
+                <form
+                  onSubmit={(e) => {
+                    e.preventDefault();
+                    void handleStageBroadcastSubmit(
+                      stageBroadcastDraft,
+                      'broadcast',
+                      stageBroadcastTarget,
+                    );
+                  }}
+                  className="mx-auto flex max-w-[780px] flex-wrap items-center gap-2 sm:flex-nowrap"
                 >
-                  Return to Text View
-                </button>
-              </div>
-            ) : (
-              <div className="relative flex flex-col gap-3 p-3 pb-16 md:block md:h-full md:p-0">
-                {(() => {
-                  const directorSpeaking =
-                    duckingEnabled &&
-                    windows.some((w) => {
+                  <select
+                    aria-label="Broadcast target"
+                    value={stageBroadcastTarget}
+                    onChange={(e) => setStageBroadcastTarget(e.target.value)}
+                    className="h-8 rounded-lg border border-slate-700 bg-slate-900 px-2 text-[11px] text-slate-100"
+                  >
+                    <option value="all">All Agents</option>
+                    {windows.map((w) => {
                       const c = charById.get(w.characterId);
-                      return c?.role === 'director' && w.speaking && !w.muted;
-                    });
-                  return windows.map((win, idx) => {
-                    const char = charById.get(win.characterId);
-                    if (!char) return null;
-                    const fallbackSlot = {
-                      x: 92 + (idx % 2) * 480,
-                      y: 16 + Math.floor(idx / 2) * 290,
-                      w: 440,
-                      h: 270,
-                      z: 10 + idx,
-                    };
-                    const b = boundsMap[win.windowId] ?? fallbackSlot;
-                    const spatialMix: SpatialMix = computeSpatialMix(
-                      { x: b.x, y: b.y, w: b.w, h: b.h },
-                      stageSize,
-                    );
-                    const isDucked =
-                      directorSpeaking && char.role !== 'director' && win.speaking && !win.muted;
-                    const latestSpeech = [...events]
-                      .reverse()
-                      .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
-
-                    return (
-                      <StageAvatarTile
-                        key={win.windowId}
-                        runtime={win}
-                        character={char}
-                        latestSpeechText={latestSpeech?.text || char.appearance.idleMood}
-                        bounds={{ x: b.x, y: b.y, w: b.w, h: b.h, z: b.z }}
-                        spatialMix={spatialMix}
-                        spatialEnabled={spatialEnabled}
-                        isDucked={isDucked}
-                        isFocused={focusedId === win.windowId}
-                        onFocus={() => bringToFront(win.windowId)}
-                        onStartDrag={(e) => startDrag(e, win.windowId, true)}
-                        onStartResize={(e) => startResize(e, win.windowId, true)}
-                        onToggleMute={() => onToggleMute(win.windowId)}
-                        onSpeakSample={() =>
-                          onSpeak(
-                            win.windowId,
-                            latestSpeech?.text || char.appearance.idleMood,
-                            true,
-                            { pan: spatialMix.pan, gain: spatialMix.gain },
-                          )
-                        }
-                      />
-                    );
-                  });
-                })()}
+                      return c ? (
+                        <option key={w.windowId} value={w.windowId}>
+                          {c.name}
+                        </option>
+                      ) : null;
+                    })}
+                  </select>
+                  <input
+                    type="text"
+                    value={stageBroadcastDraft}
+                    onChange={(e) => setStageBroadcastDraft(e.target.value)}
+                    placeholder="Send a live cue or question to the stage…"
+                    aria-label="Stage broadcast message"
+                    autoFocus
+                    className="h-8 min-w-[160px] flex-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-xs text-slate-100 placeholder:text-slate-400 focus:border-blue-500 focus:outline-none"
+                  />
+                  <button
+                    type="submit"
+                    disabled={isDispatching || !stageBroadcastDraft.trim()}
+                    className="inline-flex h-8 shrink-0 items-center gap-1.5 rounded-lg bg-blue-600 px-3 text-[11px] font-semibold text-white hover:bg-blue-500 disabled:opacity-45"
+                  >
+                    <Radio className="h-3.5 w-3.5" aria-hidden="true" />
+                    Broadcast
+                  </button>
+                  <button
+                    type="button"
+                    disabled={isDispatching || !stageBroadcastDraft.trim()}
+                    onClick={() =>
+                      void handleStageBroadcastSubmit(
+                        stageBroadcastDraft,
+                        'prompt',
+                        stageBroadcastTarget,
+                      )
+                    }
+                    className="inline-flex h-8 shrink-0 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900 px-2.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-45"
+                  >
+                    <Send className="h-3 w-3" aria-hidden="true" />
+                    Ask
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setStageBroadcastOpen(false);
+                      setPttNotice(null);
+                    }}
+                    aria-label="Close broadcast bar"
+                    className="flex h-8 w-8 shrink-0 items-center justify-center rounded-lg text-slate-400 hover:bg-slate-800 hover:text-white"
+                  >
+                    <X className="h-4 w-4" />
+                  </button>
+                </form>
+                {pttNotice && (
+                  <p className="mx-auto mt-1.5 max-w-[780px] text-[11px] text-amber-300" role="status">
+                    {pttNotice}
+                  </p>
+                )}
               </div>
             )}
+
+            {/* Main Stage Avatar Grid Area */}
+            <div className="relative min-h-0 flex-1 overflow-y-auto md:overflow-hidden">
+              {windows.length === 0 ? (
+                <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-slate-300">
+                  <p className="text-sm font-medium">No agents currently mounted on stage.</p>
+                  <button
+                    type="button"
+                    onClick={() => setViewMode('text')}
+                    className="rounded-lg border border-slate-600 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                  >
+                    Return to Text View
+                  </button>
+                </div>
+              ) : (
+                <div className="relative flex flex-col gap-3 p-3 pb-16 md:block md:h-full md:p-0">
+                  {(() => {
+                    const directorSpeaking =
+                      duckingEnabled &&
+                      windows.some((w) => {
+                        const c = charById.get(w.characterId);
+                        return c?.role === 'director' && w.speaking && !w.muted;
+                      });
+                    return windows.map((win, idx) => {
+                      const char = charById.get(win.characterId);
+                      if (!char) return null;
+                      const fallbackSlot = {
+                        x: 92 + (idx % 2) * 480,
+                        y: 16 + Math.floor(idx / 2) * 290,
+                        w: 440,
+                        h: 270,
+                        z: 10 + idx,
+                      };
+                      const b = boundsMap[win.windowId] ?? fallbackSlot;
+                      const spatialMix: SpatialMix = computeSpatialMix(
+                        { x: b.x, y: b.y, w: b.w, h: b.h },
+                        stageSize,
+                      );
+                      const isDucked =
+                        directorSpeaking && char.role !== 'director' && win.speaking && !win.muted;
+                      const latestSpeech = [...events]
+                        .reverse()
+                        .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
+
+                      return (
+                        <StageAvatarTile
+                          key={win.windowId}
+                          runtime={win}
+                          character={char}
+                          latestSpeechText={latestSpeech?.text || char.appearance.idleMood}
+                          bounds={{ x: b.x, y: b.y, w: b.w, h: b.h, z: b.z }}
+                          spatialMix={spatialMix}
+                          spatialEnabled={spatialEnabled}
+                          isDucked={isDucked}
+                          queuePosition={getQueuePosition(speechQueue, win.windowId)}
+                          isFocused={focusedId === win.windowId}
+                          onFocus={() => bringToFront(win.windowId)}
+                          onStartDrag={(e) => startDrag(e, win.windowId, true)}
+                          onStartResize={(e) => startResize(e, win.windowId, true)}
+                          onToggleMute={() => onToggleMute(win.windowId)}
+                          onSpeakSample={() =>
+                            triggerStageLine(
+                              win,
+                              char,
+                              latestSpeech?.text || char.appearance.idleMood,
+                              spatialMix,
+                            )
+                          }
+                        />
+                      );
+                    });
+                  })()}
+                </div>
+              )}
+            </div>
+
+            {/* Docked Single-Line Live Captions Subtitle Strip (never covers tile buttons) */}
+            {captionsEnabled &&
+              (liveCaption || pttActive || speechQueue.length > 0) &&
+              (() => {
+                const activeCaption = liveCaption;
+                const formatted = activeCaption
+                  ? formatCaptionSubtitle(activeCaption, speechQueue.length)
+                  : null;
+                return (
+                  <div
+                    data-testid="stage-captions-bar"
+                    role="status"
+                    aria-live="polite"
+                    className="relative z-[920] flex h-10 shrink-0 items-center justify-between gap-3 border-t border-slate-800 bg-slate-950/94 px-4 text-slate-100 backdrop-blur-xl"
+                  >
+                    <div className="min-w-0 flex-1 truncate">
+                      {formatted ? (
+                        <p className="truncate text-xs text-slate-100">
+                          <span
+                            className="mr-2 font-semibold"
+                            style={{ color: activeCaption?.accentHex || '#60a5fa' }}
+                          >
+                            {formatted.speaker}
+                          </span>
+                          <span className="text-slate-200">{formatted.body}</span>
+                        </p>
+                      ) : (
+                        <p className="truncate text-xs text-slate-300">
+                          {pttActive ? 'Listening for voice cue…' : `${speechQueue.length} speakers queued`}
+                        </p>
+                      )}
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2 text-[11px] font-mono tabular-nums text-slate-400">
+                      {formatted?.queueNote && <span>{formatted.queueNote}</span>}
+                      {(speechQueue.length > 0 || windows.some((w) => w.speaking)) && (
+                        <button
+                          type="button"
+                          onClick={clearQueueAndStop}
+                          className="rounded-md border border-slate-700 bg-slate-900 px-2 py-0.5 font-sans text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+                        >
+                          Stop
+                        </button>
+                      )}
+                    </div>
+                  </div>
+                );
+              })()}
 
             {/* Custom Stage Background Picker Popover (only when custom preset selected) */}
             {stageBg === 'custom' && customBgOpen && (
@@ -1625,7 +2127,7 @@ export function DesktopOsView({
           )}
         </button>
 
-        {/* Stage Background Selector — visible ONLY in Stage Mode */}
+        {/* Stage Controls — visible ONLY in Stage Mode */}
         {viewMode === 'stage' && (
           <div className="flex shrink-0 items-center gap-1.5">
             <select
@@ -1655,13 +2157,31 @@ export function DesktopOsView({
                 Image
               </button>
             )}
+            <select
+              aria-label="Turn-taking mode"
+              data-testid="stage-turn-mode-select"
+              value={turnMode}
+              onChange={(e) => {
+                const next = e.target.value as TurnTakingMode;
+                setTurnMode(next);
+                if (next !== 'queue' && speechQueueRef.current.length > 0) {
+                  speechQueueRef.current = [];
+                  setSpeechQueue([]);
+                }
+              }}
+              className="hidden h-7 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-medium text-slate-900 sm:block dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="ducking">Ducking</option>
+              <option value="free-for-all">Free-for-All</option>
+              <option value="queue">Queue</option>
+            </select>
             <button
               type="button"
               data-testid="stage-spatial-toggle"
               aria-pressed={spatialEnabled}
               onClick={() => setSpatialEnabled((prev) => !prev)}
               title="Pan voices left-to-right by tile position (Kokoro Web Audio)"
-              className={`hidden h-7 items-center whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
+              className={`hidden h-7 items-center whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition-colors md:inline-flex ${
                 spatialEnabled
                   ? 'border-blue-500/60 bg-blue-500/15 text-blue-700 dark:text-blue-300'
                   : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'
@@ -1671,37 +2191,55 @@ export function DesktopOsView({
             </button>
             <button
               type="button"
-              data-testid="stage-ducking-toggle"
-              aria-pressed={duckingEnabled}
-              onClick={() => setDuckingEnabled((prev) => !prev)}
-              title="Lower Friendbot volume while the Director speaks"
-              className={`hidden h-7 items-center whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
-                duckingEnabled
+              data-testid="stage-captions-toggle"
+              aria-pressed={captionsEnabled}
+              onClick={() => setCaptionsEnabled((prev) => !prev)}
+              title="Toggle live captions subtitle bar"
+              className={`inline-flex h-7 items-center whitespace-nowrap rounded-md border px-2 text-[11px] font-semibold transition-colors ${
+                captionsEnabled
                   ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
                   : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'
               }`}
             >
-              Ducking
+              CC
             </button>
             <button
               type="button"
+              data-testid="stage-ptt-btn"
+              aria-pressed={pttActive}
               onClick={() => {
-                const map: Record<string, { pan: number; gain: number }> = {};
-                windows.forEach((win, idx) => {
-                  const b = boundsMap[win.windowId] ?? {
-                    x: 92 + (idx % 2) * 480,
-                    y: 16 + Math.floor(idx / 2) * 290,
-                    w: 440,
-                    h: 270,
-                  };
-                  const mix = computeSpatialMix(
-                    { x: b.x, y: b.y, w: b.w, h: b.h },
-                    stageSize,
-                  );
-                  map[win.windowId] = { pan: mix.pan, gain: mix.gain };
-                });
-                onSpeakAll(map);
+                if (pttActive) stopPtt();
+                else startPtt();
               }}
+              title="Push to talk (or hold Space)"
+              className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition-colors ${
+                pttActive
+                  ? 'border-rose-500 bg-rose-500/20 text-rose-600 dark:text-rose-300'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              {pttActive ? <MicOff className="h-3 w-3" aria-hidden="true" /> : <Mic className="h-3 w-3" aria-hidden="true" />}
+              <span className="hidden sm:inline">{pttActive ? 'Listening' : 'Talk'}</span>
+            </button>
+            <button
+              type="button"
+              data-testid="stage-broadcast-btn"
+              aria-pressed={stageBroadcastOpen}
+              onClick={() => setStageBroadcastOpen((prev) => !prev)}
+              title="Broadcast a cue to all mounted agents"
+              className={`inline-flex h-7 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition-colors ${
+                stageBroadcastOpen
+                  ? 'border-blue-500/70 bg-blue-500/20 text-blue-700 dark:text-blue-300'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Radio className="h-3 w-3" aria-hidden="true" />
+              <span className="hidden sm:inline">Broadcast</span>
+            </button>
+            <button
+              type="button"
+              data-testid="stage-speak-all-btn"
+              onClick={() => triggerStageBatchSpeech()}
               className="hidden h-7 items-center gap-1 whitespace-nowrap rounded-md border border-slate-300 bg-slate-100 px-2 text-[11px] font-medium text-slate-800 hover:bg-slate-200 sm:inline-flex dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <Volume2 className="h-3 w-3" aria-hidden="true" />
@@ -1713,14 +2251,16 @@ export function DesktopOsView({
         {/* System Tray */}
         <div className="hidden shrink-0 items-center gap-2.5 border-l border-slate-300 pl-3 font-mono text-[11px] tabular-nums text-slate-500 sm:flex dark:border-slate-800 dark:text-slate-400">
           <span>{visibleCount}/{windows.length} Bots</span>
-          <span className="hidden xl:inline" aria-hidden="true">|</span>
-          <span className="hidden xl:inline">{totalTokens} tok</span>
-          <span className="hidden lg:inline" aria-hidden="true">|</span>
-          <span className="hidden lg:inline">
+          <span className={viewMode === 'stage' ? 'hidden 2xl:inline' : 'hidden xl:inline'} aria-hidden="true">|</span>
+          <span className={viewMode === 'stage' ? 'hidden 2xl:inline' : 'hidden xl:inline'}>{totalTokens} tok</span>
+          <span className={viewMode === 'stage' ? 'hidden 2xl:inline' : 'hidden lg:inline'} aria-hidden="true">|</span>
+          <span className={viewMode === 'stage' ? 'hidden 2xl:inline' : 'hidden lg:inline'}>
             {hostMetrics ? `MEM ${hostMetrics.memoryMb}MB` : 'LOCAL'}
           </span>
-          <span className="hidden xl:inline" aria-hidden="true">|</span>
-          <span className="hidden xl:inline">{isDispatching ? 'Running' : 'Ready'}</span>
+          <span className={viewMode === 'stage' ? 'hidden 2xl:inline' : 'hidden xl:inline'} aria-hidden="true">|</span>
+          <span className={viewMode === 'stage' ? 'hidden 2xl:inline' : 'hidden xl:inline'}>
+            {isDispatching ? 'Running' : 'Ready'}
+          </span>
           <span aria-hidden="true">|</span>
           <span>{clock}</span>
         </div>

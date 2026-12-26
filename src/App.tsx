@@ -284,7 +284,7 @@ export default function App() {
     text: string,
     allowSimultaneous = false,
     spatial?: { pan: number; gain: number },
-  ) => {
+  ): Promise<void> => {
     const win = windows.find((w) => w.windowId === windowId);
     const char = win ? characters.find((c) => c.id === win.characterId) : null;
     if (!win || !char || win.muted) return;
@@ -324,13 +324,23 @@ export default function App() {
 
     // Keep viseme lip-sync animated when headless / browser TTS returns silently or fails
     const remainingMs = Math.max(1800, fallbackMs - (res.used === 'none' ? 0 : elapsed));
-    const timerId = window.setTimeout(() => {
-      speakingTimersRef.current.delete(windowId);
-      setWindows((prev) =>
-        prev.map((w) => (w.windowId === windowId ? { ...w, speaking: false } : w)),
-      );
-    }, remainingMs);
-    speakingTimersRef.current.set(windowId, timerId);
+    await new Promise<void>((resolve) => {
+      const timerId = window.setTimeout(() => {
+        speakingTimersRef.current.delete(windowId);
+        setWindows((prev) =>
+          prev.map((w) => (w.windowId === windowId ? { ...w, speaking: false } : w)),
+        );
+        resolve();
+      }, remainingMs);
+      speakingTimersRef.current.set(windowId, timerId);
+    });
+  };
+
+  const handleStopAllSpeech = () => {
+    speakingTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+    speakingTimersRef.current.clear();
+    stopAllSpeech();
+    setWindows((prev) => prev.map((w) => (w.speaking ? { ...w, speaking: false } : w)));
   };
 
   const handleSpeakAll = (spatialByWindow?: Record<string, { pan: number; gain: number }>) => {
@@ -350,8 +360,8 @@ export default function App() {
     text: string,
     mode: 'prompt' | 'broadcast',
     targetWindowId: 'all' | string,
-  ) => {
-    stopAllSpeech();
+  ): Promise<Array<{ windowId: string; characterId: string; name: string; role: 'director' | 'friendbot'; text: string }>> => {
+    handleStopAllSpeech();
     const isBroadcast = mode === 'broadcast';
     const effectiveBroadcast = isBroadcast ? text : activeBroadcast;
 
@@ -378,13 +388,21 @@ export default function App() {
         characters.some((c) => c.id === w.characterId),
     );
 
-    if (eligibleWindows.length === 0) return;
+    if (eligibleWindows.length === 0) return [];
 
     setIsDispatching(true);
     const eligibleIds = new Set(eligibleWindows.map((w) => w.windowId));
     setWindows((prev) =>
       prev.map((w) => (eligibleIds.has(w.windowId) ? { ...w, busy: true, error: null } : w)),
     );
+
+    const producedReplies: Array<{
+      windowId: string;
+      characterId: string;
+      name: string;
+      role: 'director' | 'friendbot';
+      text: string;
+    }> = [];
 
     // Concurrent execution across isolated agent windows
     await Promise.allSettled(
@@ -449,10 +467,19 @@ export default function App() {
           );
           return nextStream;
         });
+
+        producedReplies.push({
+          windowId: win.windowId,
+          characterId: char.id,
+          name: char.name,
+          role: char.role,
+          text: result.text,
+        });
       }),
     );
 
     setIsDispatching(false);
+    return producedReplies;
   };
 
   const handleRestoreDefaults = () => {
@@ -623,12 +650,13 @@ export default function App() {
               services={services}
               isDispatching={isDispatching}
               onToggleThemeMode={setTheme}
-              onDispatchPrompt={(text, mode, target) => void handleDispatchPrompt(text, mode, target)}
+              onDispatchPrompt={(text, mode, target) => handleDispatchPrompt(text, mode, target)}
               onToggleMute={handleToggleMute}
               onSpeak={(winId, text, allowSimultaneous, spatial) =>
-                void handleSpeak(winId, text, allowSimultaneous, spatial)
+                handleSpeak(winId, text, allowSimultaneous, spatial)
               }
               onSpeakAll={handleSpeakAll}
+              onStopAllSpeech={handleStopAllSpeech}
               onRemoveWindow={handleRemoveWindow}
               onMountCharacter={handleMountCharacter}
               onUpdateCharacter={handleSaveCharacter}
