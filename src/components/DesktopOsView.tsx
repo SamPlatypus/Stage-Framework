@@ -24,7 +24,14 @@ import {
 } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
 import { StageAvatarTile } from './StageAvatarTile';
-import { startLocalDictation, type SpeechRecognitionController } from '../lib/audioBridge';
+import {
+  setStageDuckingEnabled,
+  setStageSpatialEnabled,
+  startLocalDictation,
+  updateAgentSpatialMix,
+  type SpeechRecognitionController,
+} from '../lib/audioBridge';
+import { computeSpatialMix, type SpatialMix } from '../lib/spatialAudio';
 import { generateLocalLaunchScript } from '../lib/stageEngine';
 import type {
   LocalServicesConfig,
@@ -147,8 +154,13 @@ interface DesktopOsViewProps {
   onToggleThemeMode: (mode: 'light' | 'dark') => void;
   onDispatchPrompt: (text: string, mode: 'prompt' | 'broadcast', targetWindowId: 'all' | string) => void;
   onToggleMute: (windowId: string) => void;
-  onSpeak: (windowId: string, text: string, allowSimultaneous?: boolean) => void;
-  onSpeakAll: () => void;
+  onSpeak: (
+    windowId: string,
+    text: string,
+    allowSimultaneous?: boolean,
+    spatial?: { pan: number; gain: number },
+  ) => void;
+  onSpeakAll: (spatialByWindow?: Record<string, { pan: number; gain: number }>) => void;
   onRemoveWindow: (windowId: string) => void;
   onMountCharacter: (characterId: string) => void;
   onUpdateCharacter: (char: RigForgeCharacter) => void;
@@ -215,15 +227,65 @@ export function DesktopOsView({
       return '';
     }
   });
+  const [spatialEnabled, setSpatialEnabled] = useState<boolean>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STAGE_VIEW_KEY) || '{}') as {
+        spatialEnabled?: boolean;
+      };
+      return saved.spatialEnabled ?? true;
+    } catch {
+      return true;
+    }
+  });
+  const [duckingEnabled, setDuckingEnabled] = useState<boolean>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STAGE_VIEW_KEY) || '{}') as {
+        duckingEnabled?: boolean;
+      };
+      return saved.duckingEnabled ?? true;
+    } catch {
+      return true;
+    }
+  });
+  const [stageSize, setStageSize] = useState<{ width: number; height: number }>({
+    width: 1020,
+    height: 680,
+  });
   const [customBgOpen, setCustomBgOpen] = useState(false);
 
   useEffect(() => {
     try {
-      localStorage.setItem(STAGE_VIEW_KEY, JSON.stringify({ stageBg, stageCustomBg }));
+      localStorage.setItem(
+        STAGE_VIEW_KEY,
+        JSON.stringify({ stageBg, stageCustomBg, spatialEnabled, duckingEnabled }),
+      );
     } catch {
       // ignore storage quota errors
     }
-  }, [stageBg, stageCustomBg]);
+  }, [stageBg, stageCustomBg, spatialEnabled, duckingEnabled]);
+
+  useEffect(() => {
+    setStageSpatialEnabled(spatialEnabled);
+  }, [spatialEnabled]);
+
+  useEffect(() => {
+    setStageDuckingEnabled(duckingEnabled);
+  }, [duckingEnabled]);
+
+  useEffect(() => {
+    const el = desktopRef.current;
+    if (!el) return;
+    const syncSize = () => {
+      const rect = el.getBoundingClientRect();
+      if (rect.width > 0 && rect.height > 0) {
+        setStageSize({ width: rect.width, height: rect.height });
+      }
+    };
+    syncSize();
+    const ro = new ResizeObserver(syncSize);
+    ro.observe(el);
+    return () => ro.disconnect();
+  }, []);
 
   const [osTheme, setOsTheme] = useState<DesktopThemeState>(() => {
     try {
@@ -396,10 +458,18 @@ export function DesktopOsView({
       const maxY = rect ? Math.max(0, rect.height - 60) : 800;
       const nx = Math.max(0, Math.min(maxX, snap(origX + (ev.clientX - startX))));
       const ny = Math.max(0, Math.min(maxY, snap(origY + (ev.clientY - startY))));
-      setBoundsMap((prev) => ({
-        ...prev,
-        [windowId]: { ...prev[windowId], x: nx, y: ny },
-      }));
+      setBoundsMap((prev) => {
+        const cur = prev[windowId];
+        if (!cur) return prev;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          const mix = computeSpatialMix(
+            { x: nx, y: ny, w: cur.w, h: cur.h },
+            { width: rect.width, height: rect.height },
+          );
+          updateAgentSpatialMix(windowId, mix.pan, mix.gain);
+        }
+        return { ...prev, [windowId]: { ...cur, x: nx, y: ny } };
+      });
     };
 
     const handleUp = () => {
@@ -429,12 +499,21 @@ export function DesktopOsView({
     const origH = current.h;
 
     const handleMove = (ev: PointerEvent) => {
+      const rect = desktopRef.current?.getBoundingClientRect();
       const nw = Math.max(300, snap(origW + (ev.clientX - startX)));
       const nh = Math.max(220, snap(origH + (ev.clientY - startY)));
-      setBoundsMap((prev) => ({
-        ...prev,
-        [windowId]: { ...prev[windowId], w: nw, h: nh },
-      }));
+      setBoundsMap((prev) => {
+        const cur = prev[windowId];
+        if (!cur) return prev;
+        if (rect && rect.width > 0 && rect.height > 0) {
+          const mix = computeSpatialMix(
+            { x: cur.x, y: cur.y, w: nw, h: nh },
+            { width: rect.width, height: rect.height },
+          );
+          updateAgentSpatialMix(windowId, mix.pan, mix.gain);
+        }
+        return { ...prev, [windowId]: { ...cur, w: nw, h: nh } };
+      });
     };
 
     const handleUp = () => {
@@ -975,39 +1054,61 @@ export function DesktopOsView({
               </div>
             ) : (
               <div className="relative flex flex-col gap-3 p-3 pb-16 md:block md:h-full md:p-0">
-                {windows.map((win, idx) => {
-                  const char = charById.get(win.characterId);
-                  if (!char) return null;
-                  const fallbackSlot = {
-                    x: 92 + (idx % 2) * 480,
-                    y: 16 + Math.floor(idx / 2) * 290,
-                    w: 440,
-                    h: 270,
-                    z: 10 + idx,
-                  };
-                  const b = boundsMap[win.windowId] ?? fallbackSlot;
-                  const latestSpeech = [...events]
-                    .reverse()
-                    .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
+                {(() => {
+                  const directorSpeaking =
+                    duckingEnabled &&
+                    windows.some((w) => {
+                      const c = charById.get(w.characterId);
+                      return c?.role === 'director' && w.speaking && !w.muted;
+                    });
+                  return windows.map((win, idx) => {
+                    const char = charById.get(win.characterId);
+                    if (!char) return null;
+                    const fallbackSlot = {
+                      x: 92 + (idx % 2) * 480,
+                      y: 16 + Math.floor(idx / 2) * 290,
+                      w: 440,
+                      h: 270,
+                      z: 10 + idx,
+                    };
+                    const b = boundsMap[win.windowId] ?? fallbackSlot;
+                    const spatialMix: SpatialMix = computeSpatialMix(
+                      { x: b.x, y: b.y, w: b.w, h: b.h },
+                      stageSize,
+                    );
+                    const isDucked =
+                      directorSpeaking && char.role !== 'director' && win.speaking && !win.muted;
+                    const latestSpeech = [...events]
+                      .reverse()
+                      .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
 
-                  return (
-                    <StageAvatarTile
-                      key={win.windowId}
-                      runtime={win}
-                      character={char}
-                      latestSpeechText={latestSpeech?.text || char.appearance.idleMood}
-                      bounds={{ x: b.x, y: b.y, w: b.w, h: b.h, z: b.z }}
-                      isFocused={focusedId === win.windowId}
-                      onFocus={() => bringToFront(win.windowId)}
-                      onStartDrag={(e) => startDrag(e, win.windowId, true)}
-                      onStartResize={(e) => startResize(e, win.windowId, true)}
-                      onToggleMute={() => onToggleMute(win.windowId)}
-                      onSpeakSample={() =>
-                        onSpeak(win.windowId, latestSpeech?.text || char.appearance.idleMood, true)
-                      }
-                    />
-                  );
-                })}
+                    return (
+                      <StageAvatarTile
+                        key={win.windowId}
+                        runtime={win}
+                        character={char}
+                        latestSpeechText={latestSpeech?.text || char.appearance.idleMood}
+                        bounds={{ x: b.x, y: b.y, w: b.w, h: b.h, z: b.z }}
+                        spatialMix={spatialMix}
+                        spatialEnabled={spatialEnabled}
+                        isDucked={isDucked}
+                        isFocused={focusedId === win.windowId}
+                        onFocus={() => bringToFront(win.windowId)}
+                        onStartDrag={(e) => startDrag(e, win.windowId, true)}
+                        onStartResize={(e) => startResize(e, win.windowId, true)}
+                        onToggleMute={() => onToggleMute(win.windowId)}
+                        onSpeakSample={() =>
+                          onSpeak(
+                            win.windowId,
+                            latestSpeech?.text || char.appearance.idleMood,
+                            true,
+                            { pan: spatialMix.pan, gain: spatialMix.gain },
+                          )
+                        }
+                      />
+                    );
+                  });
+                })()}
               </div>
             )}
 
@@ -1459,7 +1560,13 @@ export function DesktopOsView({
           Command
         </button>
 
-        <div className="hidden min-w-0 flex-1 items-center gap-1.5 overflow-x-auto sm:flex">
+        <div
+          className={
+            viewMode === 'stage'
+              ? 'hidden flex-1'
+              : 'hidden min-w-0 flex-1 items-center gap-1.5 overflow-x-auto sm:flex'
+          }
+        >
           {windows.map((win) => {
             const char = charById.get(win.characterId);
             const b = boundsMap[win.windowId];
@@ -1488,6 +1595,7 @@ export function DesktopOsView({
             );
           })}
         </div>
+        {viewMode === 'stage' && <div className="hidden flex-1 sm:block" aria-hidden="true" />}
 
         {/* Stage View / Text View Toggle (Prominent System Tray Action) */}
         <button
@@ -1549,7 +1657,51 @@ export function DesktopOsView({
             )}
             <button
               type="button"
-              onClick={onSpeakAll}
+              data-testid="stage-spatial-toggle"
+              aria-pressed={spatialEnabled}
+              onClick={() => setSpatialEnabled((prev) => !prev)}
+              title="Pan voices left-to-right by tile position (Kokoro Web Audio)"
+              className={`hidden h-7 items-center whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
+                spatialEnabled
+                  ? 'border-blue-500/60 bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                  : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'
+              }`}
+            >
+              Spatial
+            </button>
+            <button
+              type="button"
+              data-testid="stage-ducking-toggle"
+              aria-pressed={duckingEnabled}
+              onClick={() => setDuckingEnabled((prev) => !prev)}
+              title="Lower Friendbot volume while the Director speaks"
+              className={`hidden h-7 items-center whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
+                duckingEnabled
+                  ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                  : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'
+              }`}
+            >
+              Ducking
+            </button>
+            <button
+              type="button"
+              onClick={() => {
+                const map: Record<string, { pan: number; gain: number }> = {};
+                windows.forEach((win, idx) => {
+                  const b = boundsMap[win.windowId] ?? {
+                    x: 92 + (idx % 2) * 480,
+                    y: 16 + Math.floor(idx / 2) * 290,
+                    w: 440,
+                    h: 270,
+                  };
+                  const mix = computeSpatialMix(
+                    { x: b.x, y: b.y, w: b.w, h: b.h },
+                    stageSize,
+                  );
+                  map[win.windowId] = { pan: mix.pan, gain: mix.gain };
+                });
+                onSpeakAll(map);
+              }}
               className="hidden h-7 items-center gap-1 whitespace-nowrap rounded-md border border-slate-300 bg-slate-100 px-2 text-[11px] font-medium text-slate-800 hover:bg-slate-200 sm:inline-flex dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
             >
               <Volume2 className="h-3 w-3" aria-hidden="true" />

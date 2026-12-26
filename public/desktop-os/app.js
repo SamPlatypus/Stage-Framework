@@ -13,6 +13,8 @@
   let viewMode = 'text';
   let stageBg = 'dim-studio';
   let stageCustomBg = '';
+  let spatialEnabled = true;
+  let duckingEnabled = true;
   const speakingState = new Map(); // windowId -> { startedAt, durationMs, timerId, text }
   let visemeRaf = null;
 
@@ -65,6 +67,7 @@
   }
 
   function stopAgentSpeech(windowId) {
+    if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.stopChannel(windowId);
     const st = speakingState.get(windowId);
     if (st && st.timerId) clearTimeout(st.timerId);
     speakingState.delete(windowId);
@@ -79,21 +82,35 @@
         return;
       }
       const now = performance.now();
+      const directorSpeaking =
+        duckingEnabled &&
+        windows.some((w) => {
+          const c = findChar(w.characterId);
+          return c && c.role === 'director' && !w.muted && speakingState.has(w.windowId);
+        });
       speakingState.forEach((st, winId) => {
         const tile = document.querySelector(`[data-stage-win="${winId}"]`);
         if (!tile) return;
+        const win = windows.find((w) => w.windowId === winId);
+        const char = win ? findChar(win.characterId) : null;
+        const ducked = Boolean(directorSpeaking && char && char.role !== 'director');
+        tile.dataset.ducked = ducked ? 'true' : 'false';
+
         const elapsed = (now - st.startedAt) % Math.max(600, st.text.length * 72);
         const idx = Math.floor(elapsed / 72) % Math.max(1, st.text.length);
         const code = charToViseme(st.text[idx] || ' ');
         const shape = VISEME_SHAPES[code] || VISEME_SHAPES.REST;
+        const liveAmp = window.FriendBotAudioMixer ? window.FriendBotAudioMixer.getAmplitude(winId) : 0;
+        const open = liveAmp > 0.01 ? Math.min(1, Math.max(0.06, shape.open * 0.45 + liveAmp * 0.65)) : shape.open;
+
         tile.dataset.viseme = code;
         const mouth = tile.querySelector('ellipse');
         if (mouth) {
           mouth.setAttribute('rx', String(Math.max(5, 10 * shape.width)));
-          mouth.setAttribute('ry', String(Math.max(1.4, 7.5 * shape.open)));
+          mouth.setAttribute('ry', String(Math.max(1.4, 7.5 * open)));
         }
         const label = tile.querySelector('[data-stage-status]');
-        if (label) label.textContent = `Speaking · ${code}`;
+        if (label) label.textContent = ducked ? `Ducked · ${code}` : `Speaking · ${code}`;
       });
       visemeRaf = setTimeout(tick, 65);
     };
@@ -143,6 +160,15 @@
     if (!layer) return;
     layer.innerHTML = '';
 
+    const overlay = document.getElementById('stage-overlay');
+    const viewport = overlay ? overlay.getBoundingClientRect() : { width: 1280, height: 720 };
+    const directorSpeaking =
+      duckingEnabled &&
+      windows.some((w) => {
+        const c = findChar(w.characterId);
+        return c && c.role === 'director' && !w.muted && speakingState.has(w.windowId);
+      });
+
     windows.forEach((win) => {
       const char = findChar(win.characterId);
       if (!char) return;
@@ -154,6 +180,12 @@
       };
       const idle = app.idleAnimation || 'breathing';
       const speaking = !win.muted && speakingState.has(win.windowId);
+      const ducked = Boolean(speaking && directorSpeaking && char.role !== 'director');
+      const mix = window.FriendBotAudioMixer
+        ? window.FriendBotAudioMixer.computeSpatialMix({ x: win.x, y: win.y, w: win.w, h: win.h }, viewport)
+        : { pan: 0, gain: 1 };
+      const panLabel =
+        spatialEnabled && window.FriendBotAudioMixer ? window.FriendBotAudioMixer.formatPanLabel(mix.pan) : '';
       const latestAgentMsg = [...win.messages].reverse().find((m) => m.role === 'agent');
       const speechSample = (latestAgentMsg && latestAgentMsg.text) || app.idleMood || `${char.name} ready.`;
 
@@ -161,6 +193,9 @@
       tile.className = 'stage-tile';
       tile.dataset.stageWin = win.windowId;
       tile.dataset.speaking = speaking ? 'true' : 'false';
+      tile.dataset.ducked = ducked ? 'true' : 'false';
+      tile.dataset.pan = String(mix.pan);
+      tile.dataset.gain = String(mix.gain);
       tile.dataset.viseme = 'REST';
       tile.setAttribute('aria-label', `${char.name} stage tile`);
       tile.style.left = `${win.x}px`;
@@ -172,7 +207,7 @@
       tile.style.setProperty('--tile-accent', habitat.accentHex);
       tile.style.borderColor = speaking ? habitat.accentHex : `${habitat.accentHex}77`;
       tile.style.boxShadow = speaking
-        ? `0 0 0 1px ${habitat.accentHex}, 0 0 28px ${habitat.accentHex}55`
+        ? `0 0 0 1px ${habitat.accentHex}, 0 0 28px ${habitat.accentHex}${ducked ? '33' : '55'}`
         : `0 10px 30px rgba(0,0,0,0.45), 0 0 16px ${habitat.accentHex}22`;
 
       const earHtml =
@@ -192,8 +227,8 @@
       const bodyIdle = idle === 'head-tilt' ? 'idle-head-tilt' : 'idle-breathing';
       tile.innerHTML = `
         <div class="stage-tile-header">
-          <span>${escapeHtml(habitat.label)}</span>
-          <span data-stage-status>${speaking ? 'Speaking' : escapeHtml(idle)}</span>
+          <span data-stage-habitat>${escapeHtml(habitat.label)}${panLabel ? ` · ${escapeHtml(panLabel)}` : ''}</span>
+          <span data-stage-status>${speaking ? (ducked ? 'Ducked' : 'Speaking') : escapeHtml(idle)}</span>
         </div>
         <div class="stage-tile-body">
           <div class="stage-avatar-rig ${bodyIdle}">
@@ -241,7 +276,24 @@
         resizeEl: tile.querySelector('.resize-handle'),
         state: win,
         getSnap: () => Boolean(theme.snapGrid),
-        onChange: persist,
+        onChange: () => {
+          persist();
+          if (window.FriendBotAudioMixer) {
+            const vp = overlay ? overlay.getBoundingClientRect() : { width: 1280, height: 720 };
+            const nextMix = window.FriendBotAudioMixer.computeSpatialMix(
+              { x: win.x, y: win.y, w: win.w, h: win.h },
+              vp,
+            );
+            window.FriendBotAudioMixer.updateSpatial(win.windowId, nextMix.pan, nextMix.gain);
+            tile.dataset.pan = String(nextMix.pan);
+            tile.dataset.gain = String(nextMix.gain);
+            const hSpan = tile.querySelector('[data-stage-habitat]');
+            if (hSpan) {
+              const pLabel = spatialEnabled ? window.FriendBotAudioMixer.formatPanLabel(nextMix.pan) : '';
+              hSpan.textContent = `${habitat.label}${pLabel ? ` · ${pLabel}` : ''}`;
+            }
+          }
+        },
         onFocus: (id) => {
           focusedWindowId = id;
           renderTaskbar();
@@ -1030,6 +1082,22 @@
         applyStageBg();
       };
       reader.readAsDataURL(file);
+    });
+
+    document.getElementById('stage-spatial-btn')?.addEventListener('click', (e) => {
+      spatialEnabled = !spatialEnabled;
+      e.currentTarget.classList.toggle('active', spatialEnabled);
+      e.currentTarget.setAttribute('aria-pressed', String(spatialEnabled));
+      if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setSpatialEnabled(spatialEnabled);
+      renderStageTiles();
+    });
+
+    document.getElementById('stage-ducking-btn')?.addEventListener('click', (e) => {
+      duckingEnabled = !duckingEnabled;
+      e.currentTarget.classList.toggle('active', duckingEnabled);
+      e.currentTarget.setAttribute('aria-pressed', String(duckingEnabled));
+      if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setDuckingEnabled(duckingEnabled);
+      renderStageTiles();
     });
 
     document.getElementById('stage-speak-all-btn')?.addEventListener('click', () => {

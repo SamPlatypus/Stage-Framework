@@ -279,7 +279,12 @@ export default function App() {
     );
   };
 
-  const handleSpeak = async (windowId: string, text: string, allowSimultaneous = false) => {
+  const handleSpeak = async (
+    windowId: string,
+    text: string,
+    allowSimultaneous = false,
+    spatial?: { pan: number; gain: number },
+  ) => {
     const win = windows.find((w) => w.windowId === windowId);
     const char = win ? characters.find((c) => c.id === win.characterId) : null;
     if (!win || !char || win.muted) return;
@@ -304,7 +309,9 @@ export default function App() {
     const startedAt = performance.now();
     const res = await speakWithVoiceProfile(line, char.voice, services.kokoroEndpoint, {
       agentKey: windowId,
+      role: char.role,
       allowSimultaneous,
+      spatial,
     });
     const elapsed = performance.now() - startedAt;
 
@@ -326,7 +333,7 @@ export default function App() {
     speakingTimersRef.current.set(windowId, timerId);
   };
 
-  const handleSpeakAll = () => {
+  const handleSpeakAll = (spatialByWindow?: Record<string, { pan: number; gain: number }>) => {
     windows.forEach((win) => {
       if (win.muted) return;
       const char = characters.find((c) => c.id === win.characterId);
@@ -335,7 +342,7 @@ export default function App() {
         .reverse()
         .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
       const line = latest?.text || char.appearance.idleMood || `${char.name} standing by.`;
-      void handleSpeak(win.windowId, line, true);
+      void handleSpeak(win.windowId, line, true, spatialByWindow?.[win.windowId]);
     });
   };
 
@@ -618,8 +625,8 @@ export default function App() {
               onToggleThemeMode={setTheme}
               onDispatchPrompt={(text, mode, target) => void handleDispatchPrompt(text, mode, target)}
               onToggleMute={handleToggleMute}
-              onSpeak={(winId, text, allowSimultaneous) =>
-                void handleSpeak(winId, text, allowSimultaneous)
+              onSpeak={(winId, text, allowSimultaneous, spatial) =>
+                void handleSpeak(winId, text, allowSimultaneous, spatial)
               }
               onSpeakAll={handleSpeakAll}
               onRemoveWindow={handleRemoveWindow}

@@ -1205,3 +1205,19 @@ body {
     animation: none !important;
   }
 }
+
+.stage-toggle-btn.active {
+  border-color: rgba(59, 130, 246, 0.7);
+  background: rgba(59, 130, 246, 0.22);
+  color: #93c5fd;
+}
+
+.stage-tile[data-ducked="true"] {
+  opacity: 0.76;
+}
+
+@media (max-width: 768px) {
+  .stage-mode-controls .stage-toggle-btn {
+    display: none;
+  }
+}

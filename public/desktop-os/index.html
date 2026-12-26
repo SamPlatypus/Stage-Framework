@@ -255,6 +255,8 @@
             Image
             <input type="file" id="stage-bg-file" accept="image/*" hidden />
           </label>
+          <button type="button" id="stage-spatial-btn" class="mini-btn stage-toggle-btn active" aria-pressed="true" title="Pan voices left-to-right by tile position">Spatial</button>
+          <button type="button" id="stage-ducking-btn" class="mini-btn stage-toggle-btn active" aria-pressed="true" title="Lower FriendBot volume while the Director speaks">Ducking</button>
           <button type="button" id="stage-speak-all-btn" class="mini-btn">Speak All</button>
         </div>
 
@@ -276,6 +278,7 @@
     <script src="./mcp-client.js"></script>
     <script src="./theme-engine.js"></script>
     <script src="./window-manager.js"></script>
+    <script src="./audio-mixer.js"></script>
     <script src="./app.js"></script>
   </body>
 </html>

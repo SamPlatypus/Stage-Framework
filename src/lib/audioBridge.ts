@@ -1,14 +1,43 @@
 import type { VoiceProfile } from './types';
+import { stageAudioMixer } from './stageAudioMixer';
 
 export interface SpeakResult {
   used: 'kokoro' | 'browser-fallback' | 'none';
   error?: string;
 }
 
+export interface SpeakOptions {
+  agentKey?: string;
+  role?: 'director' | 'friendbot';
+  allowSimultaneous?: boolean;
+  spatial?: { pan: number; gain: number };
+}
+
 let activeAudio: HTMLAudioElement | null = null;
 const activeAgentAudio = new Map<string, HTMLAudioElement>();
 
+export function updateAgentSpatialMix(agentKey: string, pan: number, gain: number): void {
+  stageAudioMixer.updateSpatial(agentKey, pan, gain);
+}
+
+export function setStageSpatialEnabled(enabled: boolean): void {
+  stageAudioMixer.setSpatialEnabled(enabled);
+}
+
+export function setStageDuckingEnabled(enabled: boolean): void {
+  stageAudioMixer.setDuckingEnabled(enabled);
+}
+
+export function getAgentAmplitude(agentKey: string): number {
+  return stageAudioMixer.getAmplitude(agentKey);
+}
+
+export function isAgentMixerDucked(agentKey: string): boolean {
+  return stageAudioMixer.isDucked(agentKey);
+}
+
 export function stopAgentSpeech(agentKey: string): void {
+  stageAudioMixer.stopChannel(agentKey);
   const existing = activeAgentAudio.get(agentKey);
   if (existing) {
     existing.pause();
@@ -17,6 +46,7 @@ export function stopAgentSpeech(agentKey: string): void {
 }
 
 export function stopAllSpeech(): void {
+  stageAudioMixer.stopAll();
   if (activeAudio) {
     activeAudio.pause();
     activeAudio = null;
@@ -32,7 +62,7 @@ export async function speakWithVoiceProfile(
   text: string,
   voice: VoiceProfile,
   kokoroEndpointOverride?: string,
-  options?: { agentKey?: string; allowSimultaneous?: boolean },
+  options?: SpeakOptions,
 ): Promise<SpeakResult> {
   const agentKey = options?.agentKey;
   const allowSimultaneous = Boolean(options?.allowSimultaneous);
@@ -61,18 +91,35 @@ export async function speakWithVoiceProfile(
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
-        if (allowSimultaneous && agentKey) {
-          activeAgentAudio.set(agentKey, audio);
-        } else {
-          activeAudio = audio;
+        const channelKey = agentKey || `single-${Date.now()}`;
+        const attachedToMixer = stageAudioMixer.attachChannel({
+          agentKey: channelKey,
+          role: options?.role ?? 'friendbot',
+          audio,
+          objectUrl: url,
+          pan: options?.spatial?.pan ?? 0,
+          gain: options?.spatial?.gain ?? 1,
+        });
+
+        if (!attachedToMixer) {
+          if (allowSimultaneous && agentKey) {
+            activeAgentAudio.set(agentKey, audio);
+          } else {
+            activeAudio = audio;
+          }
         }
+
         await new Promise<void>((resolve, reject) => {
           const cleanup = () => {
-            URL.revokeObjectURL(url);
-            if (agentKey && activeAgentAudio.get(agentKey) === audio) {
-              activeAgentAudio.delete(agentKey);
+            if (attachedToMixer) {
+              stageAudioMixer.stopChannel(channelKey);
+            } else {
+              URL.revokeObjectURL(url);
+              if (agentKey && activeAgentAudio.get(agentKey) === audio) {
+                activeAgentAudio.delete(agentKey);
+              }
+              if (activeAudio === audio) activeAudio = null;
             }
-            if (activeAudio === audio) activeAudio = null;
           };
           audio.onended = () => {
             cleanup();

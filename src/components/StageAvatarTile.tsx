@@ -6,6 +6,12 @@ import {
   getTimelineDurationMs,
   textToVisemeTimeline,
 } from '../lib/visemeEngine';
+import { getAgentAmplitude } from '../lib/audioBridge';
+import {
+  blendVisemeOpenWithAmplitude,
+  formatSpatialPanLabel,
+  type SpatialMix,
+} from '../lib/spatialAudio';
 import type { RigForgeCharacter, WindowRuntime } from '../lib/types';
 
 interface StageAvatarTileProps {
@@ -13,6 +19,9 @@ interface StageAvatarTileProps {
   character: RigForgeCharacter;
   latestSpeechText: string;
   bounds: { x: number; y: number; w: number; h: number; z: number };
+  spatialMix?: SpatialMix;
+  spatialEnabled?: boolean;
+  isDucked?: boolean;
   isFocused: boolean;
   onFocus: () => void;
   onStartDrag: (e: ReactPointerEvent<HTMLDivElement>) => void;
@@ -26,6 +35,9 @@ export function StageAvatarTile({
   character,
   latestSpeechText,
   bounds,
+  spatialMix,
+  spatialEnabled = true,
+  isDucked = false,
   isFocused,
   onFocus,
   onStartDrag,
@@ -35,6 +47,7 @@ export function StageAvatarTile({
 }: StageAvatarTileProps) {
   const [imgFailed, setImgFailed] = useState(false);
   const [elapsedMs, setElapsedMs] = useState(0);
+  const [amplitude, setAmplitude] = useState(0);
 
   const habitat = character.appearance.habitat ?? {
     label: 'Neutral Stage',
@@ -59,10 +72,11 @@ export function StageAvatarTile({
     [latestSpeechText, character.name, character.voice.speed, skeleton.visemeMap],
   );
 
-  // Run viseme lip-sync timer only while this agent is actively speaking
+  // Run viseme lip-sync & live RMS amplitude polling only while this agent is actively speaking
   useEffect(() => {
     if (!runtime.speaking || runtime.muted) {
       setElapsedMs(0);
+      setAmplitude(0);
       return;
     }
     const startedAt = performance.now();
@@ -70,14 +84,21 @@ export function StageAvatarTile({
     const timer = window.setInterval(() => {
       const next = (performance.now() - startedAt) % duration;
       setElapsedMs(next);
+      setAmplitude(getAgentAmplitude(runtime.windowId));
     }, 55);
     return () => window.clearInterval(timer);
-  }, [runtime.speaking, runtime.muted, timeline]);
+  }, [runtime.speaking, runtime.muted, runtime.windowId, timeline]);
 
-  const activeViseme =
-    runtime.speaking && !runtime.muted
-      ? getActiveVisemeAt(timeline, elapsedMs)
-      : { code: 'REST' as const, ...DEFAULT_VISEME_MAP.REST, startMs: 0, endMs: 120 };
+  const speakingActive = runtime.speaking && !runtime.muted;
+  const activeViseme = speakingActive
+    ? getActiveVisemeAt(timeline, elapsedMs)
+    : { code: 'REST' as const, ...DEFAULT_VISEME_MAP.REST, startMs: 0, endMs: 120 };
+  const effectiveOpen = blendVisemeOpenWithAmplitude(
+    activeViseme.open,
+    amplitude,
+    speakingActive,
+  );
+  const panLabel = spatialEnabled && spatialMix ? formatSpatialPanLabel(spatialMix.pan) : '';
 
   const bodyIdleClass =
     idleKind === 'head-tilt'
@@ -93,8 +114,11 @@ export function StageAvatarTile({
   return (
     <section
       data-testid={`stage-tile-${character.id}`}
-      data-speaking={runtime.speaking && !runtime.muted ? 'true' : 'false'}
+      data-speaking={speakingActive ? 'true' : 'false'}
       data-viseme={activeViseme.code}
+      data-pan={spatialMix ? String(spatialMix.pan) : '0'}
+      data-gain={spatialMix ? String(spatialMix.gain) : '1'}
+      data-ducked={isDucked ? 'true' : 'false'}
       aria-label={`${character.name} stage tile`}
       onPointerDown={onFocus}
       className="group flex flex-col overflow-hidden rounded-2xl border bg-[#0E131B] text-slate-100 transition-shadow duration-200 max-md:!static max-md:!h-[300px] max-md:!w-full md:absolute"
@@ -105,15 +129,15 @@ export function StageAvatarTile({
         height: `${bounds.h}px`,
         zIndex: bounds.z,
         background: habitat.backgroundCss,
-        borderColor: runtime.speaking && !runtime.muted
+        opacity: isDucked ? 0.76 : 1,
+        borderColor: speakingActive
           ? habitat.accentHex
           : isFocused
             ? `${habitat.accentHex}CC`
             : `${habitat.accentHex}66`,
-        boxShadow:
-          runtime.speaking && !runtime.muted
-            ? `0 0 0 1px ${habitat.accentHex}, 0 0 28px ${habitat.accentHex}55`
-            : `0 10px 34px rgba(0,0,0,0.45), 0 0 18px ${habitat.accentHex}20`,
+        boxShadow: speakingActive
+          ? `0 0 0 1px ${habitat.accentHex}, 0 0 ${Math.round(24 + amplitude * 22)}px ${habitat.accentHex}${isDucked ? '33' : '66'}`
+          : `0 10px 34px rgba(0,0,0,0.45), 0 0 18px ${habitat.accentHex}20`,
       }}
     >
       {/* Draggable Invisible/Subtle Header */}
@@ -123,9 +147,14 @@ export function StageAvatarTile({
       >
         <span className="truncate font-mono text-[10px] tracking-wide text-slate-300/80">
           {habitat.label}
+          {panLabel ? ` · ${panLabel}` : ''}
         </span>
-        <span className="font-mono text-[10px] text-slate-400">
-          {runtime.speaking && !runtime.muted ? `Speaking · ${activeViseme.code}` : idleKind}
+        <span className="shrink-0 font-mono text-[10px] text-slate-400">
+          {speakingActive
+            ? isDucked
+              ? `Ducked · ${activeViseme.code}`
+              : `Speaking · ${activeViseme.code}`
+            : idleKind}
         </span>
       </div>
 
@@ -180,10 +209,9 @@ export function StageAvatarTile({
             className="relative h-[120px] w-[120px] shrink-0 overflow-hidden rounded-full border-2 bg-slate-900 sm:h-[132px] sm:w-[132px]"
             style={{
               borderColor: habitat.accentHex,
-              boxShadow:
-                runtime.speaking && !runtime.muted
-                  ? `0 0 24px ${habitat.accentHex}66`
-                  : `0 0 0 4px ${habitat.accentHex}1F`,
+              boxShadow: speakingActive
+                ? `0 0 ${Math.round(18 + amplitude * 24)}px ${habitat.accentHex}${isDucked ? '44' : '77'}`
+                : `0 0 0 4px ${habitat.accentHex}1F`,
             }}
           >
             {!imgFailed && character.appearance.avatarUrl ? (
@@ -201,7 +229,7 @@ export function StageAvatarTile({
             )}
           </div>
 
-          {/* Viseme-Driven Lip-Sync Indicator */}
+          {/* Viseme-Driven Lip-Sync Indicator (blended with true RMS amplitude) */}
           <div
             aria-hidden="true"
             className="absolute -bottom-2.5 left-1/2 flex h-6 w-14 -translate-x-1/2 items-center justify-center rounded-full border bg-slate-950/90 backdrop-blur-sm"
@@ -212,8 +240,8 @@ export function StageAvatarTile({
                 cx="20"
                 cy="10"
                 rx={Math.max(5, 10 * activeViseme.width)}
-                ry={Math.max(1.6, 7.5 * activeViseme.open)}
-                fill={runtime.speaking && !runtime.muted ? habitat.accentHex : '#64748b'}
+                ry={Math.max(1.6, 7.5 * effectiveOpen)}
+                fill={speakingActive ? habitat.accentHex : '#64748b'}
               />
             </svg>
           </div>
