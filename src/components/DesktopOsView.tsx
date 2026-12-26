@@ -4,6 +4,7 @@ import {
   ChevronUp,
   Download,
   ExternalLink,
+  Focus,
   Grid,
   Image as ImageIcon,
   LayoutGrid,
@@ -14,9 +15,11 @@ import {
   Plus,
   Radio,
   RotateCcw,
+  Save,
   Send,
   Settings,
   Square,
+  Trash2,
   Video,
   Volume2,
   VolumeX,
@@ -32,6 +35,16 @@ import {
   type SpeechRecognitionController,
 } from '../lib/audioBridge';
 import { computeSpatialMix, type SpatialMix } from '../lib/spatialAudio';
+import {
+  BLOCKING_PRESETS,
+  computeBlockingLayout,
+  denormalizeCustomPreset,
+  getTileCameraState,
+  normalizeTileBounds,
+  resolveSpotlightWindowId,
+  type BlockingPresetId,
+  type CustomBlockingPreset,
+} from '../lib/stageBlocking';
 import {
   buildOrderedSpeechQueue,
   dequeueNextSpeaker,
@@ -79,6 +92,7 @@ export type StageBgPreset = 'dim-studio' | 'neon-void' | 'pure-black' | 'custom'
 const BOUNDS_KEY = 'stage-os-bounds-v1';
 const DESKTOP_THEME_KEY = 'stage-os-theme-v1';
 const STAGE_VIEW_KEY = 'stage-os-view-prefs-v1';
+const BLOCKING_CUSTOM_KEY = 'stage-os-blocking-v1';
 const GRID_SIZE = 24;
 
 function getStageBackgroundStyle(preset: StageBgPreset, customBg: string): React.CSSProperties {
@@ -289,6 +303,30 @@ export function DesktopOsView({
       return true;
     }
   });
+  const [spotlightEnabled, setSpotlightEnabled] = useState<boolean>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STAGE_VIEW_KEY) || '{}') as {
+        spotlightEnabled?: boolean;
+      };
+      return saved.spotlightEnabled ?? false;
+    } catch {
+      return false;
+    }
+  });
+  const [activeBlocking, setActiveBlocking] = useState<BlockingPresetId | string>('gallery');
+  const [blockingMenuOpen, setBlockingMenuOpen] = useState(false);
+  const [customPresetName, setCustomPresetName] = useState('');
+  const [customPresets, setCustomPresets] = useState<CustomBlockingPreset[]>(() => {
+    try {
+      const raw = localStorage.getItem(BLOCKING_CUSTOM_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as CustomBlockingPreset[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [pinnedSpotlightId, setPinnedSpotlightId] = useState<string | null>(null);
   const [stageBroadcastOpen, setStageBroadcastOpen] = useState(false);
   const [stageBroadcastDraft, setStageBroadcastDraft] = useState('');
   const [stageBroadcastTarget, setStageBroadcastTarget] = useState<'all' | string>('all');
@@ -315,12 +353,20 @@ export function DesktopOsView({
     try {
       localStorage.setItem(
         STAGE_VIEW_KEY,
-        JSON.stringify({ stageBg, stageCustomBg, spatialEnabled, turnMode, captionsEnabled }),
+        JSON.stringify({ stageBg, stageCustomBg, spatialEnabled, turnMode, captionsEnabled, spotlightEnabled }),
       );
     } catch {
       // ignore storage quota errors
     }
-  }, [stageBg, stageCustomBg, spatialEnabled, turnMode, captionsEnabled]);
+  }, [stageBg, stageCustomBg, spatialEnabled, turnMode, captionsEnabled, spotlightEnabled]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(BLOCKING_CUSTOM_KEY, JSON.stringify(customPresets));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [customPresets]);
 
   useEffect(() => {
     setStageSpatialEnabled(spatialEnabled);
@@ -683,6 +729,89 @@ export function DesktopOsView({
   const totalTokens = events.reduce((acc, ev) => acc + Math.max(4, Math.round(ev.text.length / 4)), 0);
   const visibleCount = windows.filter((w) => !boundsMap[w.windowId]?.minimized).length;
 
+  const getBlockingTiles = () =>
+    windows.map((win) => {
+      const char = charById.get(win.characterId);
+      return {
+        windowId: win.windowId,
+        role: (char?.role ?? 'friendbot') as 'director' | 'friendbot',
+        name: char?.name ?? 'Agent',
+      };
+    });
+
+  const applyRectMapWithSpatial = (
+    rects: Record<string, { x: number; y: number; w: number; h: number; z: number }>,
+    vp: { width: number; height: number },
+  ) => {
+    setBoundsMap((prev) => {
+      const next = { ...prev };
+      Object.entries(rects).forEach(([winId, r]) => {
+        const existing = next[winId] ?? {
+          x: r.x,
+          y: r.y,
+          w: r.w,
+          h: r.h,
+          z: r.z,
+          minimized: false,
+          maximized: false,
+          ragOpen: false,
+          settingsOpen: false,
+        };
+        next[winId] = { ...existing, x: r.x, y: r.y, w: r.w, h: r.h, z: r.z, minimized: false, maximized: false };
+        const mix = computeSpatialMix({ x: r.x, y: r.y, w: r.w, h: r.h }, vp);
+        updateAgentSpatialMix(winId, mix.pan, mix.gain);
+      });
+      return next;
+    });
+  };
+
+  const applyBlockingPreset = (preset: BlockingPresetId) => {
+    const rect = desktopRef.current?.getBoundingClientRect();
+    const captionReserve =
+      viewMode === 'stage' && captionsEnabled && (liveCaption || pttActive || speechQueue.length > 0) ? 40 : 0;
+    const vp = rect
+      ? { width: rect.width, height: Math.max(320, rect.height - captionReserve) }
+      : stageSize;
+    const layout = computeBlockingLayout(preset, getBlockingTiles(), vp, focusedId);
+    applyRectMapWithSpatial(layout, vp);
+    setActiveBlocking(preset);
+    setBlockingMenuOpen(false);
+  };
+
+  const saveCustomBlockingPreset = () => {
+    const rect = desktopRef.current?.getBoundingClientRect();
+    const vp = rect ? { width: rect.width, height: rect.height } : stageSize;
+    const label = customPresetName.trim() || `Custom ${customPresets.length + 1}`;
+    const slots = normalizeTileBounds(
+      boundsMap,
+      vp,
+      windows.map((w) => w.windowId),
+    );
+    const created: CustomBlockingPreset = {
+      id: `custom-${Date.now().toString(36)}`,
+      name: label,
+      createdAt: Date.now(),
+      slots,
+    };
+    setCustomPresets((prev) => [...prev, created]);
+    setActiveBlocking(created.id);
+    setCustomPresetName('');
+  };
+
+  const applyCustomPreset = (preset: CustomBlockingPreset) => {
+    const rect = desktopRef.current?.getBoundingClientRect();
+    const vp = rect ? { width: rect.width, height: rect.height } : stageSize;
+    const layout = denormalizeCustomPreset(preset, getBlockingTiles(), vp);
+    applyRectMapWithSpatial(layout, vp);
+    setActiveBlocking(preset.id);
+    setBlockingMenuOpen(false);
+  };
+
+  const deleteCustomPreset = (presetId: string) => {
+    setCustomPresets((prev) => prev.filter((p) => p.id !== presetId));
+    if (activeBlocking === presetId) setActiveBlocking('gallery');
+  };
+
   const getSpatialForWindow = (windowId: string, idx = 0): SpatialMix => {
     const b = boundsMap[windowId] ?? {
       x: 92 + (idx % 2) * 480,
@@ -955,7 +1084,7 @@ export function DesktopOsView({
           target?.tagName,
           Boolean(target?.isContentEditable),
           e.ctrlKey || e.metaKey || e.altKey,
-          menuOpen || customBgOpen,
+          menuOpen || customBgOpen || blockingMenuOpen,
         )
       ) {
         return;
@@ -1507,12 +1636,21 @@ export function DesktopOsView({
               ) : (
                 <div className="relative flex flex-col gap-3 p-3 pb-16 md:block md:h-full md:p-0">
                   {(() => {
+                    const directorWin = windows.find((w) => charById.get(w.characterId)?.role === 'director');
+                    const speakingIds = windows.filter((w) => w.speaking && !w.muted).map((w) => w.windowId);
                     const directorSpeaking =
                       duckingEnabled &&
                       windows.some((w) => {
                         const c = charById.get(w.characterId);
                         return c?.role === 'director' && w.speaking && !w.muted;
                       });
+                    const activeSpotlightId = resolveSpotlightWindowId({
+                      enabled: spotlightEnabled,
+                      pinnedWindowId: pinnedSpotlightId,
+                      speakingWindowIds: speakingIds,
+                      directorWindowId: directorWin?.windowId ?? null,
+                    });
+
                     return windows.map((win, idx) => {
                       const char = charById.get(win.characterId);
                       if (!char) return null;
@@ -1530,6 +1668,7 @@ export function DesktopOsView({
                       );
                       const isDucked =
                         directorSpeaking && char.role !== 'director' && win.speaking && !win.muted;
+                      const cameraState = getTileCameraState(win.windowId, activeSpotlightId);
                       const latestSpeech = [...events]
                         .reverse()
                         .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
@@ -1545,8 +1684,13 @@ export function DesktopOsView({
                           spatialEnabled={spatialEnabled}
                           isDucked={isDucked}
                           queuePosition={getQueuePosition(speechQueue, win.windowId)}
+                          cameraState={cameraState}
+                          isPinnedSpotlight={pinnedSpotlightId === win.windowId}
                           isFocused={focusedId === win.windowId}
                           onFocus={() => bringToFront(win.windowId)}
+                          onToggleSpotlight={() =>
+                            setPinnedSpotlightId((prev) => (prev === win.windowId ? null : win.windowId))
+                          }
                           onStartDrag={(e) => startDrag(e, win.windowId, true)}
                           onStartResize={(e) => startResize(e, win.windowId, true)}
                           onToggleMute={() => onToggleMute(win.windowId)}
@@ -1613,6 +1757,136 @@ export function DesktopOsView({
                   </div>
                 );
               })()}
+
+            {/* Blocking Presets & Stage Camera Popover */}
+            {blockingMenuOpen && (
+              <div
+                data-testid="stage-blocking-popover"
+                role="dialog"
+                aria-label="Blocking presets and stage camera"
+                className="fixed bottom-12 right-3 z-[960] w-[min(320px,calc(100vw-24px))] space-y-3 rounded-xl border border-slate-700 bg-slate-950/95 p-3.5 text-xs text-slate-100 shadow-2xl backdrop-blur-xl"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold">Blocking & Camera</span>
+                  <button
+                    type="button"
+                    onClick={() => setBlockingMenuOpen(false)}
+                    aria-label="Close blocking menu"
+                    className="rounded p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+
+                {/* Camera Spotlight Toggle */}
+                <div className="flex items-center justify-between gap-2 rounded-lg border border-slate-800 bg-slate-900/70 px-2.5 py-2">
+                  <div className="min-w-0">
+                    <p className="font-medium text-slate-100">Spotlight Speaker</p>
+                    <p className="text-[10.5px] text-slate-400">Emphasize active speaker, dim idle tiles</p>
+                  </div>
+                  <button
+                    type="button"
+                    data-testid="stage-spotlight-toggle"
+                    aria-pressed={spotlightEnabled}
+                    onClick={() => {
+                      setSpotlightEnabled((prev) => {
+                        const next = !prev;
+                        if (!next) setPinnedSpotlightId(null);
+                        return next;
+                      });
+                    }}
+                    className={`inline-flex h-7 shrink-0 items-center gap-1 rounded-md border px-2.5 text-[11px] font-semibold transition-colors ${
+                      spotlightEnabled
+                        ? 'border-blue-500 bg-blue-500/20 text-blue-300'
+                        : 'border-slate-700 bg-slate-900 text-slate-300 hover:bg-slate-800'
+                    }`}
+                  >
+                    <Focus className="h-3 w-3" aria-hidden="true" />
+                    {spotlightEnabled ? 'On' : 'Off'}
+                  </button>
+                </div>
+
+                {pinnedSpotlightId && (
+                  <button
+                    type="button"
+                    onClick={() => setPinnedSpotlightId(null)}
+                    className="w-full rounded-md border border-slate-700 bg-slate-900 py-1.5 text-[11px] font-medium text-slate-200 hover:bg-slate-800"
+                  >
+                    Release Pinned Camera Spotlight
+                  </button>
+                )}
+
+                {/* Built-in Presets */}
+                <div className="grid grid-cols-2 gap-1.5">
+                  {BLOCKING_PRESETS.map((p) => (
+                    <button
+                      key={p.id}
+                      type="button"
+                      data-testid={`blocking-preset-${p.id}`}
+                      onClick={() => applyBlockingPreset(p.id)}
+                      className={`rounded-lg border px-2.5 py-2 text-left transition-colors ${
+                        activeBlocking === p.id
+                          ? 'border-blue-500 bg-blue-500/15 text-white'
+                          : 'border-slate-800 bg-slate-900/70 text-slate-200 hover:border-slate-600'
+                      }`}
+                    >
+                      <p className="font-semibold">{p.label}</p>
+                      <p className="mt-0.5 text-[10px] leading-tight text-slate-400">{p.description}</p>
+                    </button>
+                  ))}
+                </div>
+
+                {/* Custom Presets Save/Apply */}
+                <div className="space-y-2 border-t border-slate-800 pt-2.5">
+                  <div className="flex gap-1.5">
+                    <input
+                      type="text"
+                      value={customPresetName}
+                      onChange={(e) => setCustomPresetName(e.target.value)}
+                      placeholder="Custom layout name…"
+                      aria-label="Custom blocking preset name"
+                      className="min-w-0 flex-1 rounded-md border border-slate-700 bg-slate-900 px-2 py-1 text-[11px] text-slate-100 placeholder:text-slate-500 focus:border-blue-500 focus:outline-none"
+                    />
+                    <button
+                      type="button"
+                      data-testid="blocking-save-btn"
+                      onClick={saveCustomBlockingPreset}
+                      className="inline-flex shrink-0 items-center gap-1 rounded-md bg-blue-600 px-2.5 py-1 text-[11px] font-semibold text-white hover:bg-blue-500"
+                    >
+                      <Save className="h-3 w-3" aria-hidden="true" />
+                      Save
+                    </button>
+                  </div>
+
+                  {customPresets.length > 0 && (
+                    <div className="max-h-28 space-y-1 overflow-y-auto">
+                      {customPresets.map((cp) => (
+                        <div
+                          key={cp.id}
+                          className="flex items-center justify-between gap-2 rounded-md border border-slate-800 bg-slate-900/70 px-2 py-1"
+                        >
+                          <button
+                            type="button"
+                            onClick={() => applyCustomPreset(cp)}
+                            className="min-w-0 flex-1 truncate text-left text-[11px] font-medium text-slate-200 hover:text-blue-300"
+                          >
+                            {cp.name}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => deleteCustomPreset(cp.id)}
+                            aria-label={`Delete preset ${cp.name}`}
+                            className="rounded p-1 text-slate-500 hover:bg-rose-500/20 hover:text-rose-300"
+                          >
+                            <Trash2 className="h-3 w-3" />
+                          </button>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+              </div>
+            )}
 
             {/* Custom Stage Background Picker Popover (only when custom preset selected) */}
             {stageBg === 'custom' && customBgOpen && (
@@ -2175,6 +2449,24 @@ export function DesktopOsView({
               <option value="free-for-all">Free-for-All</option>
               <option value="queue">Queue</option>
             </select>
+            <button
+              type="button"
+              data-testid="stage-blocking-btn"
+              aria-expanded={blockingMenuOpen}
+              onClick={() => {
+                setCustomBgOpen(false);
+                setBlockingMenuOpen((prev) => !prev);
+              }}
+              title="Stage blocking presets & Spotlight speaker camera"
+              className={`hidden h-7 items-center gap-1 whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition-colors sm:inline-flex ${
+                blockingMenuOpen || spotlightEnabled
+                  ? 'border-blue-500/60 bg-blue-500/15 text-blue-700 dark:text-blue-300'
+                  : 'border-slate-300 bg-white text-slate-700 hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800'
+              }`}
+            >
+              <Grid className="h-3 w-3" aria-hidden="true" />
+              Blocking
+            </button>
             <button
               type="button"
               data-testid="stage-spatial-toggle"

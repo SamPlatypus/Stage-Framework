@@ -23,9 +23,354 @@
   let speechQueue = [];
   let queueRunning = false;
   let queueGen = 0;
+  const BLOCKING_KEY = 'friendbot-os-blocking-v1';
+  let activeBlocking = 'gallery';
+  let blockingMenuOpen = false;
+  let spotlightEnabled = false;
+  let pinnedSpotlightId = null;
+  let customBlockingPresets = [];
   let liveCaption = null; // { speakerName, accentHex, text, isInterim }
   const speakingState = new Map(); // windowId -> { startedAt, durationMs, timerId, text }
   let visemeRaf = null;
+
+  function loadBlockingState() {
+    try {
+      const raw = localStorage.getItem(BLOCKING_KEY);
+      if (!raw) return;
+      const saved = JSON.parse(raw);
+      if (typeof saved.spotlightEnabled === 'boolean') spotlightEnabled = saved.spotlightEnabled;
+      if (Array.isArray(saved.customPresets)) customBlockingPresets = saved.customPresets;
+    } catch {
+      // ignore corrupted blocking state
+    }
+  }
+
+  function saveBlockingState() {
+    try {
+      localStorage.setItem(
+        BLOCKING_KEY,
+        JSON.stringify({ spotlightEnabled, customPresets: customBlockingPresets }),
+      );
+    } catch {
+      // ignore quota errors
+    }
+  }
+
+  function clampNum(val, min, max) {
+    return Math.max(min, Math.min(max, val));
+  }
+
+  function getDirectorWindowId() {
+    const dir = windows.find((w) => {
+      const c = findChar(w.characterId);
+      return c && c.role === 'director';
+    });
+    return dir ? dir.windowId : null;
+  }
+
+  function resolveSpotlightWindowId() {
+    if (!spotlightEnabled) return pinnedSpotlightId;
+    if (pinnedSpotlightId) return pinnedSpotlightId;
+    const speakingIds = windows
+      .filter((w) => !w.muted && speakingState.has(w.windowId))
+      .map((w) => w.windowId);
+    if (speakingIds.length === 0) return null;
+    const dirId = getDirectorWindowId();
+    if (dirId && speakingIds.includes(dirId)) return dirId;
+    return speakingIds[0];
+  }
+
+  function getTileCameraState(windowId, spotId) {
+    if (!spotId) return 'normal';
+    return windowId === spotId ? 'spotlight' : 'dimmed';
+  }
+
+  function pickPrimaryDirectorIdx(tiles, focusWinId) {
+    const dirIdx = tiles.findIndex((t) => t.role === 'director');
+    if (dirIdx >= 0) return dirIdx;
+    if (focusWinId) {
+      const fIdx = tiles.findIndex((t) => t.windowId === focusWinId);
+      if (fIdx >= 0) return fIdx;
+    }
+    return 0;
+  }
+
+  function computeBlockingLayout(preset, tiles, viewport, focusWinId) {
+    const result = {};
+    if (!tiles.length) return result;
+    const vw = Math.max(480, Math.round(viewport.width));
+    const vh = Math.max(320, Math.round(viewport.height));
+    const pad = 16;
+    const gap = 14;
+    const availW = vw - pad * 2;
+    const availH = vh - pad * 2;
+
+    if (preset === 'gallery') {
+      const cols = tiles.length <= 1 ? 1 : tiles.length <= 4 ? 2 : 3;
+      const rows = Math.max(1, Math.ceil(tiles.length / cols));
+      const w = Math.floor((availW - gap * (cols - 1)) / cols);
+      const h = Math.floor((availH - gap * (rows - 1)) / rows);
+      tiles.forEach((tile, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        result[tile.windowId] = { x: pad + col * (w + gap), y: pad + row * (h + gap), w, h, z: 10 + idx };
+      });
+      return result;
+    }
+
+    if (preset === 'panel') {
+      if (tiles.length <= 4) {
+        const w = Math.floor((availW - gap * (tiles.length - 1)) / tiles.length);
+        tiles.forEach((tile, idx) => {
+          result[tile.windowId] = { x: pad + idx * (w + gap), y: pad, w, h: availH, z: 10 + idx };
+        });
+        return result;
+      }
+      const cols = Math.min(4, Math.ceil(tiles.length / 2));
+      const rows = Math.ceil(tiles.length / cols);
+      const w = Math.floor((availW - gap * (cols - 1)) / cols);
+      const h = Math.floor((availH - gap * (rows - 1)) / rows);
+      tiles.forEach((tile, idx) => {
+        const col = idx % cols;
+        const row = Math.floor(idx / cols);
+        result[tile.windowId] = { x: pad + col * (w + gap), y: pad + row * (h + gap), w, h, z: 10 + idx };
+      });
+      return result;
+    }
+
+    if (preset === 'director-center') {
+      if (tiles.length === 1) {
+        result[tiles[0].windowId] = { x: pad, y: pad, w: availW, h: availH, z: 20 };
+        return result;
+      }
+      const heroIdx = pickPrimaryDirectorIdx(tiles, focusWinId);
+      const hero = tiles[heroIdx];
+      const others = tiles.filter((_, i) => i !== heroIdx);
+      const heroW = Math.round(clampNum(availW * 0.44, 320, 560));
+      const sideW = Math.floor((availW - heroW - gap * 2) / 2);
+      const heroX = pad + sideW + gap;
+      result[hero.windowId] = { x: heroX, y: pad, w: heroW, h: availH, z: 30 };
+
+      const leftWing = others.filter((_, i) => i % 2 === 0);
+      const rightWing = others.filter((_, i) => i % 2 === 1);
+      const placeWing = (wing, x, baseZ) => {
+        if (!wing.length) return;
+        const h = Math.floor((availH - gap * (wing.length - 1)) / wing.length);
+        wing.forEach((tile, i) => {
+          result[tile.windowId] = { x, y: pad + i * (h + gap), w: sideW, h, z: baseZ + i };
+        });
+      };
+      placeWing(leftWing, pad, 12);
+      placeWing(rightWing, heroX + heroW + gap, 15);
+      return result;
+    }
+
+    // one-on-one: primary two-shot + compact standby dock
+    const primaryAIdx = pickPrimaryDirectorIdx(tiles, focusWinId);
+    const primaryA = tiles[primaryAIdx];
+    const rest = tiles.filter((_, i) => i !== primaryAIdx);
+    const partnerIdx =
+      focusWinId && focusWinId !== primaryA.windowId
+        ? Math.max(0, rest.findIndex((t) => t.windowId === focusWinId))
+        : 0;
+    const primaryB = rest[partnerIdx];
+    const standby = rest.filter((_, i) => i !== partnerIdx);
+
+    const hasStandby = standby.length > 0;
+    const dockH = hasStandby ? Math.round(clampNum(availH * 0.3, 150, 210)) : 0;
+    const mainH = hasStandby ? availH - dockH - gap : availH;
+
+    if (!primaryB) {
+      result[primaryA.windowId] = { x: pad, y: pad, w: availW, h: mainH, z: 25 };
+      return result;
+    }
+    const pairW = Math.floor((availW - gap) / 2);
+    result[primaryA.windowId] = { x: pad, y: pad, w: pairW, h: mainH, z: 25 };
+    result[primaryB.windowId] = { x: pad + pairW + gap, y: pad, w: pairW, h: mainH, z: 24 };
+    if (hasStandby) {
+      const sbW = Math.floor((availW - gap * (standby.length - 1)) / standby.length);
+      const sbY = pad + mainH + gap;
+      standby.forEach((tile, idx) => {
+        result[tile.windowId] = { x: pad + idx * (sbW + gap), y: sbY, w: sbW, h: dockH, z: 12 + idx };
+      });
+    }
+    return result;
+  }
+
+  function normalizeTileBounds(viewport) {
+    const vw = Math.max(1, viewport.width);
+    const vh = Math.max(1, viewport.height);
+    const slots = {};
+    windows.forEach((w) => {
+      slots[w.windowId] = {
+        rx: Number(clampNum(w.x / vw, 0, 0.92).toFixed(4)),
+        ry: Number(clampNum(w.y / vh, 0, 0.92).toFixed(4)),
+        rw: Number(clampNum(w.w / vw, 0.14, 1).toFixed(4)),
+        rh: Number(clampNum(w.h / vh, 0.18, 1).toFixed(4)),
+      };
+    });
+    return slots;
+  }
+
+  function denormalizeCustomPreset(preset, tiles, viewport) {
+    const vw = Math.max(480, viewport.width);
+    const vh = Math.max(320, viewport.height);
+    const fallback = computeBlockingLayout('gallery', tiles, viewport, null);
+    const result = {};
+    tiles.forEach((tile, idx) => {
+      const norm = preset.slots && preset.slots[tile.windowId];
+      if (!norm) {
+        result[tile.windowId] = fallback[tile.windowId];
+        return;
+      }
+      const w = Math.max(200, Math.round(norm.rw * vw));
+      const h = Math.max(150, Math.round(norm.rh * vh));
+      const x = Math.round(clampNum(norm.rx * vw, 0, Math.max(0, vw - w)));
+      const y = Math.round(clampNum(norm.ry * vh, 0, Math.max(0, vh - h)));
+      result[tile.windowId] = { x, y, w, h, z: 10 + idx };
+    });
+    return result;
+  }
+
+  function getStageViewport() {
+    const layer = document.getElementById('stage-tiles-layer');
+    if (layer && layer.clientWidth > 0 && layer.clientHeight > 0) {
+      return { width: layer.clientWidth, height: layer.clientHeight };
+    }
+    const overlay = document.getElementById('stage-overlay');
+    if (overlay && overlay.clientWidth > 0 && overlay.clientHeight > 0) {
+      return { width: overlay.clientWidth, height: overlay.clientHeight };
+    }
+    return { width: window.innerWidth || 1280, height: (window.innerHeight || 800) - 44 };
+  }
+
+  function applyRectMapWithSpatial(rectMap) {
+    const vp = getStageViewport();
+    windows.forEach((win) => {
+      const r = rectMap[win.windowId];
+      if (!r) return;
+      win.maximized = false;
+      win.x = r.x;
+      win.y = r.y;
+      win.w = r.w;
+      win.h = r.h;
+      win.z = r.z;
+      if (window.FriendBotAudioMixer) {
+        const mix = window.FriendBotAudioMixer.computeSpatialMix(r, vp);
+        window.FriendBotAudioMixer.updateSpatial(win.windowId, mix.pan, mix.gain);
+      }
+    });
+    persist();
+    renderStageTiles();
+  }
+
+  function applyBlockingPreset(presetId) {
+    activeBlocking = presetId;
+    const tiles = windows.map((w) => {
+      const c = findChar(w.characterId);
+      return { windowId: w.windowId, role: c ? c.role : 'friendbot', name: c ? c.name : w.windowId };
+    });
+    const rectMap = computeBlockingLayout(presetId, tiles, getStageViewport(), pinnedSpotlightId || focusedWindowId);
+    applyRectMapWithSpatial(rectMap);
+    renderBlockingPopover();
+  }
+
+  function fitStageTilesToLayer() {
+    if (viewMode !== 'stage' || window.innerWidth <= 768) return;
+    const layer = document.getElementById('stage-tiles-layer');
+    if (!layer) return;
+    const availH = layer.clientHeight;
+    if (availH <= 80) return;
+
+    let maxBottom = 0;
+    windows.forEach((w) => {
+      maxBottom = Math.max(maxBottom, w.y + w.h);
+    });
+    const targetBottom = availH - 8;
+    const scaleY = maxBottom > targetBottom && maxBottom > 0 ? targetBottom / maxBottom : 1;
+
+    windows.forEach((win) => {
+      const tile = layer.querySelector(`[data-stage-win="${win.windowId}"]`);
+      if (!tile) return;
+      const drawY = scaleY < 1 ? Math.max(4, Math.floor(win.y * scaleY)) : win.y;
+      const drawH =
+        scaleY < 1 ? Math.max(120, Math.min(targetBottom - drawY, Math.floor(win.h * scaleY))) : win.h;
+      tile.style.top = `${drawY}px`;
+      tile.style.height = `${drawH}px`;
+      tile.classList.toggle('compact-w', win.w < 275);
+      tile.classList.toggle('compact-h', drawH < 215);
+    });
+  }
+
+  function renderBlockingPopover() {
+    const pop = document.getElementById('stage-blocking-popover');
+    const btn = document.getElementById('stage-blocking-btn');
+    const spotBtn = document.getElementById('stage-spotlight-toggle');
+    const pinRow = document.getElementById('stage-spotlight-pin-row');
+    const pinLabel = document.getElementById('stage-spotlight-pin-label');
+    const customList = document.getElementById('blocking-custom-list');
+
+    if (pop) pop.hidden = !blockingMenuOpen;
+    if (btn) {
+      btn.setAttribute('aria-expanded', String(blockingMenuOpen));
+      btn.classList.toggle('active', blockingMenuOpen || spotlightEnabled || Boolean(pinnedSpotlightId));
+    }
+    if (spotBtn) {
+      spotBtn.classList.toggle('active', spotlightEnabled);
+      spotBtn.setAttribute('aria-pressed', String(spotlightEnabled));
+      spotBtn.textContent = spotlightEnabled ? 'On' : 'Off';
+    }
+    if (pinRow && pinLabel) {
+      pinRow.hidden = !pinnedSpotlightId;
+      if (pinnedSpotlightId) {
+        const w = windows.find((item) => item.windowId === pinnedSpotlightId);
+        const c = w ? findChar(w.characterId) : null;
+        pinLabel.textContent = `Pinned: ${c ? c.name : pinnedSpotlightId}`;
+      }
+    }
+    document.querySelectorAll('[data-blocking-preset]').forEach((pBtn) => {
+      pBtn.classList.toggle('active', pBtn.getAttribute('data-blocking-preset') === activeBlocking);
+    });
+    if (customList) {
+      if (!customBlockingPresets.length) {
+        customList.innerHTML = '<span class="muted small" style="margin:0">No saved layouts yet.</span>';
+      } else {
+        customList.innerHTML = customBlockingPresets
+          .map(
+            (preset) => `
+            <div class="blocking-custom-item">
+              <button type="button" class="seg-btn ${activeBlocking === preset.id ? 'active' : ''}" data-custom-apply="${escapeHtml(preset.id)}">${escapeHtml(preset.name)}</button>
+              <button type="button" class="icon-btn" data-custom-del="${escapeHtml(preset.id)}" aria-label="Delete ${escapeHtml(preset.name)}">✕</button>
+            </div>
+          `,
+          )
+          .join('');
+        customList.querySelectorAll('[data-custom-apply]').forEach((applyBtn) => {
+          applyBtn.addEventListener('click', () => {
+            const id = applyBtn.getAttribute('data-custom-apply');
+            const preset = customBlockingPresets.find((p) => p.id === id);
+            if (!preset) return;
+            activeBlocking = preset.id;
+            const tiles = windows.map((w) => {
+              const c = findChar(w.characterId);
+              return { windowId: w.windowId, role: c ? c.role : 'friendbot', name: c ? c.name : w.windowId };
+            });
+            applyRectMapWithSpatial(denormalizeCustomPreset(preset, tiles, getStageViewport()));
+            renderBlockingPopover();
+          });
+        });
+        customList.querySelectorAll('[data-custom-del]').forEach((delBtn) => {
+          delBtn.addEventListener('click', () => {
+            const id = delBtn.getAttribute('data-custom-del');
+            customBlockingPresets = customBlockingPresets.filter((p) => p.id !== id);
+            if (activeBlocking === id) activeBlocking = 'gallery';
+            saveBlockingState();
+            renderBlockingPopover();
+          });
+        });
+      }
+    }
+  }
 
   const VISEME_SHAPES = {
     REST: { open: 0.08, width: 0.85 },
@@ -58,19 +403,21 @@
     if (!bar || !body) return;
     const show = viewMode === 'stage' && captionsEnabled && (liveCaption || pttActive || speechQueue.length > 0);
     bar.hidden = !show;
-    if (!show) return;
-    if (liveCaption) {
-      const clean = String(liveCaption.text || '').replace(/\s+/g, ' ').trim();
-      const snippet = clean.length > 190 ? `…${clean.slice(clean.length - 188)}` : clean;
-      const speakerLabel = liveCaption.isInterim ? `${liveCaption.speakerName} (listening)` : liveCaption.speakerName;
-      body.innerHTML = `<strong style="color:${escapeHtml(liveCaption.accentHex || '#60a5fa')};margin-right:8px">${escapeHtml(speakerLabel)}</strong><span>${escapeHtml(snippet)}</span>`;
-    } else if (pttActive) {
-      body.textContent = 'Listening for voice cue…';
-    } else {
-      body.textContent = `${speechQueue.length} speakers queued`;
+    if (show) {
+      if (liveCaption) {
+        const clean = String(liveCaption.text || '').replace(/\s+/g, ' ').trim();
+        const snippet = clean.length > 190 ? `…${clean.slice(clean.length - 188)}` : clean;
+        const speakerLabel = liveCaption.isInterim ? `${liveCaption.speakerName} (listening)` : liveCaption.speakerName;
+        body.innerHTML = `<strong style="color:${escapeHtml(liveCaption.accentHex || '#60a5fa')};margin-right:8px">${escapeHtml(speakerLabel)}</strong><span>${escapeHtml(snippet)}</span>`;
+      } else if (pttActive) {
+        body.textContent = 'Listening for voice cue…';
+      } else {
+        body.textContent = `${speechQueue.length} speakers queued`;
+      }
+      if (qCount) qCount.textContent = speechQueue.length > 0 ? `${speechQueue.length} queued` : '';
+      if (stopBtn) stopBtn.hidden = !(speechQueue.length > 0 || speakingState.size > 0);
     }
-    if (qCount) qCount.textContent = speechQueue.length > 0 ? `${speechQueue.length} queued` : '';
-    if (stopBtn) stopBtn.hidden = !(speechQueue.length > 0 || speakingState.size > 0);
+    requestAnimationFrame(fitStageTilesToLayer);
   }
 
   function getQueuePos(windowId) {
@@ -276,11 +623,14 @@
       syncStageBroadcastTargets();
       renderStageTiles();
       renderCaptions();
+      renderBlockingPopover();
       ensureVisemeLoop();
     } else {
       const bar = document.getElementById('stage-broadcast-bar');
       if (bar) bar.hidden = true;
       stageBroadcastOpen = false;
+      blockingMenuOpen = false;
+      renderBlockingPopover();
       renderWindows();
     }
   }
@@ -306,8 +656,8 @@
     if (!layer) return;
     layer.innerHTML = '';
 
-    const overlay = document.getElementById('stage-overlay');
-    const viewport = overlay ? overlay.getBoundingClientRect() : { width: 1280, height: 720 };
+    const viewport = getStageViewport();
+    const spotlightId = resolveSpotlightWindowId();
     const directorSpeaking =
       duckingEnabled &&
       windows.some((w) => {
@@ -328,6 +678,8 @@
       const speaking = !win.muted && speakingState.has(win.windowId);
       const ducked = Boolean(speaking && directorSpeaking && char.role !== 'director');
       const qPos = getQueuePos(win.windowId);
+      const cameraState = getTileCameraState(win.windowId, spotlightId);
+      const isPinned = pinnedSpotlightId === win.windowId;
       const mix = window.FriendBotAudioMixer
         ? window.FriendBotAudioMixer.computeSpatialMix({ x: win.x, y: win.y, w: win.w, h: win.h }, viewport)
         : { pan: 0, gain: 1 };
@@ -341,6 +693,7 @@
       tile.dataset.stageWin = win.windowId;
       tile.dataset.speaking = speaking ? 'true' : 'false';
       tile.dataset.ducked = ducked ? 'true' : 'false';
+      tile.dataset.camera = cameraState;
       tile.dataset.queuePos = String(qPos);
       tile.dataset.pan = String(mix.pan);
       tile.dataset.gain = String(mix.gain);
@@ -350,13 +703,21 @@
       tile.style.top = `${win.y}px`;
       tile.style.width = `${win.w}px`;
       tile.style.height = `${win.h}px`;
-      tile.style.zIndex = String(win.z);
+      tile.style.zIndex = String(cameraState === 'spotlight' ? win.z + 40 : win.z);
       tile.style.background = habitat.backgroundCss;
       tile.style.setProperty('--tile-accent', habitat.accentHex);
-      tile.style.borderColor = speaking ? habitat.accentHex : qPos > 0 ? `${habitat.accentHex}AA` : `${habitat.accentHex}77`;
-      tile.style.boxShadow = speaking
-        ? `0 0 0 1px ${habitat.accentHex}, 0 0 28px ${habitat.accentHex}${ducked ? '33' : '55'}`
-        : `0 10px 30px rgba(0,0,0,0.45), 0 0 16px ${habitat.accentHex}22`;
+      tile.style.borderColor =
+        cameraState === 'spotlight' || speaking
+          ? habitat.accentHex
+          : qPos > 0
+            ? `${habitat.accentHex}AA`
+            : `${habitat.accentHex}77`;
+      tile.style.boxShadow =
+        cameraState === 'spotlight'
+          ? `0 0 0 1px ${habitat.accentHex}, 0 0 38px ${habitat.accentHex}66`
+          : speaking
+            ? `0 0 0 1px ${habitat.accentHex}, 0 0 28px ${habitat.accentHex}${ducked ? '33' : '55'}`
+            : `0 10px 30px rgba(0,0,0,0.45), 0 0 16px ${habitat.accentHex}22`;
 
       const earHtml =
         app.earStyle === 'antenna'
@@ -376,7 +737,10 @@
       tile.innerHTML = `
         <div class="stage-tile-header">
           <span data-stage-habitat>${escapeHtml(habitat.label)}${panLabel ? ` · ${escapeHtml(panLabel)}` : ''}</span>
-          <span data-stage-status>${speaking ? (ducked ? 'Ducked' : 'Speaking') : qPos > 0 ? `Queued #${qPos}` : escapeHtml(idle)}</span>
+          <span class="stage-tile-header-right">
+            <span data-stage-status>${speaking ? (ducked ? 'Ducked' : 'Speaking') : qPos > 0 ? `Queued #${qPos}` : escapeHtml(idle)}</span>
+            <button type="button" class="stage-spot-btn ${isPinned ? 'active' : ''}" data-st-act="spot" aria-label="${isPinned ? `Release spotlight on ${escapeHtml(char.name)}` : `Spotlight ${escapeHtml(char.name)}`}" aria-pressed="${isPinned}" title="${isPinned ? 'Release spotlight pin' : 'Pin spotlight camera'}">◎</button>
+          </span>
         </div>
         <div class="stage-tile-body">
           <div class="stage-avatar-rig ${bodyIdle}">
@@ -404,6 +768,13 @@
         </div>
         <div class="resize-handle"></div>
       `;
+
+      tile.querySelector('[data-st-act="spot"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        pinnedSpotlightId = pinnedSpotlightId === win.windowId ? null : win.windowId;
+        renderStageTiles();
+        renderBlockingPopover();
+      });
 
       tile.querySelector('[data-st-act="speak"]')?.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -433,8 +804,10 @@
         getSnap: () => Boolean(theme.snapGrid),
         onChange: () => {
           persist();
+          const vp = getStageViewport();
+          tile.classList.toggle('compact-w', win.w < 275);
+          tile.classList.toggle('compact-h', win.h < 215);
           if (window.FriendBotAudioMixer) {
-            const vp = overlay ? overlay.getBoundingClientRect() : { width: 1280, height: 720 };
             const nextMix = window.FriendBotAudioMixer.computeSpatialMix(
               { x: win.x, y: win.y, w: win.w, h: win.h },
               vp,
@@ -457,6 +830,7 @@
 
       layer.appendChild(tile);
     });
+    fitStageTilesToLayer();
   }
 
   function loadPersisted() {
@@ -1263,6 +1637,49 @@
       renderCaptions();
     });
 
+    document.getElementById('stage-blocking-btn')?.addEventListener('click', () => {
+      blockingMenuOpen = !blockingMenuOpen;
+      renderBlockingPopover();
+    });
+    document.getElementById('stage-blocking-close')?.addEventListener('click', () => {
+      blockingMenuOpen = false;
+      renderBlockingPopover();
+    });
+    document.getElementById('stage-spotlight-toggle')?.addEventListener('click', () => {
+      spotlightEnabled = !spotlightEnabled;
+      saveBlockingState();
+      renderBlockingPopover();
+      renderStageTiles();
+    });
+    document.getElementById('stage-spotlight-unpin')?.addEventListener('click', () => {
+      pinnedSpotlightId = null;
+      renderBlockingPopover();
+      renderStageTiles();
+    });
+    document.querySelectorAll('[data-blocking-preset]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const presetId = btn.getAttribute('data-blocking-preset');
+        if (presetId) applyBlockingPreset(presetId);
+      });
+    });
+    document.getElementById('blocking-save-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      const input = document.getElementById('blocking-custom-name');
+      const name = input ? input.value.trim() : '';
+      if (!name) return;
+      const preset = {
+        id: `custom-${Date.now().toString(36)}`,
+        name,
+        createdAt: Date.now(),
+        slots: normalizeTileBounds(getStageViewport()),
+      };
+      customBlockingPresets.push(preset);
+      activeBlocking = preset.id;
+      if (input) input.value = '';
+      saveBlockingState();
+      renderBlockingPopover();
+    });
+
     const toggleStageBroadcast = (force) => {
       stageBroadcastOpen = typeof force === 'boolean' ? force : !stageBroadcastOpen;
       const bar = document.getElementById('stage-broadcast-bar');
@@ -1276,6 +1693,7 @@
         syncStageBroadcastTargets();
         document.getElementById('stage-broadcast-text')?.focus();
       }
+      requestAnimationFrame(fitStageTilesToLayer);
     };
 
     document.getElementById('stage-broadcast-btn')?.addEventListener('click', () => toggleStageBroadcast());
@@ -1394,7 +1812,7 @@
       if (tag === 'input' || tag === 'textarea' || tag === 'select' || tag === 'button') return;
       if (e.ctrlKey || e.metaKey || e.altKey) return;
       const menu = document.getElementById('command-menu');
-      if (menu && !menu.hidden) return;
+      if ((menu && !menu.hidden) || blockingMenuOpen) return;
       e.preventDefault();
       if (!pttActive) startStandalonePtt();
     });
@@ -1405,20 +1823,29 @@
       }
     });
 
+    window.addEventListener('resize', () => {
+      if (viewMode === 'stage') fitStageTilesToLayer();
+    });
+
     document.getElementById('stage-speak-all-btn')?.addEventListener('click', () => {
       triggerBatchStageSpeech();
     });
 
-    // Close Command Center on desktop click outside
+    // Close Command Center & Blocking Popover on desktop click outside
     document.getElementById('desktop-surface')?.addEventListener('pointerdown', (e) => {
       if (!e.target.closest('#command-menu') && !e.target.closest('[data-action]')) {
         toggleCommandMenu(false);
+      }
+      if (blockingMenuOpen && !e.target.closest('#stage-blocking-popover') && !e.target.closest('#stage-blocking-btn')) {
+        blockingMenuOpen = false;
+        renderBlockingPopover();
       }
     });
   }
 
   // Boot sequence
   loadPersisted();
+  loadBlockingState();
   if (windows.length === 0) {
     seedDefaultWindows();
   }

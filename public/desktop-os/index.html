@@ -249,6 +249,60 @@
         </div>
       </section>
 
+      <!-- Stage Blocking & Spotlight Popover -->
+      <section
+        id="stage-blocking-popover"
+        class="stage-blocking-popover"
+        role="dialog"
+        aria-label="Stage Blocking and Camera"
+        hidden
+      >
+        <div class="blocking-head">
+          <h3>Blocking &amp; Camera</h3>
+          <button type="button" id="stage-blocking-close" class="icon-btn" aria-label="Close blocking menu">✕</button>
+        </div>
+
+        <div class="blocking-section">
+          <div class="blocking-row">
+            <span class="field-label">Spotlight Speaker</span>
+            <button type="button" id="stage-spotlight-toggle" class="mini-btn stage-toggle-btn" aria-pressed="false">Off</button>
+          </div>
+          <div id="stage-spotlight-pin-row" class="blocking-row" hidden>
+            <span id="stage-spotlight-pin-label" class="muted small" style="margin:0">Pinned</span>
+            <button type="button" id="stage-spotlight-unpin" class="mini-btn">Release pin</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="blocking-section">
+          <span class="field-label">Stage Presets</span>
+          <div class="blocking-grid">
+            <button type="button" class="seg-btn" data-blocking-preset="gallery">Gallery</button>
+            <button type="button" class="seg-btn" data-blocking-preset="panel">Panel</button>
+            <button type="button" class="seg-btn" data-blocking-preset="director-center">Director Center</button>
+            <button type="button" class="seg-btn" data-blocking-preset="one-on-one">1-on-1</button>
+          </div>
+        </div>
+
+        <div class="divider"></div>
+
+        <div class="blocking-section">
+          <span class="field-label">Custom Blocking</span>
+          <form id="blocking-save-form" class="row gap-2">
+            <input
+              type="text"
+              id="blocking-custom-name"
+              class="field-input"
+              placeholder="Layout name…"
+              aria-label="Custom blocking preset name"
+            />
+            <button type="submit" id="blocking-save-btn" class="primary-btn mini-btn-pad">Save</button>
+          </form>
+          <div id="blocking-custom-list" class="blocking-custom-list"></div>
+        </div>
+      </section>
+
       <!-- Taskbar & System Tray -->
       <footer class="taskbar" aria-label="Taskbar and System Tray">
         <button
@@ -289,6 +343,7 @@
             <option value="free-for-all">Free-for-All</option>
             <option value="queue">Queue</option>
           </select>
+          <button type="button" id="stage-blocking-btn" class="mini-btn stage-toggle-btn" aria-expanded="false" aria-controls="stage-blocking-popover" title="Stage blocking presets and spotlight camera">Blocking</button>
           <button type="button" id="stage-spatial-btn" class="mini-btn stage-toggle-btn active" aria-pressed="true" title="Pan voices left-to-right by tile position">Spatial</button>
           <button type="button" id="stage-cc-btn" class="mini-btn stage-toggle-btn active-emerald" aria-pressed="true" title="Toggle live captions subtitle bar">CC</button>
           <button type="button" id="stage-ptt-btn" class="mini-btn stage-ptt-btn" aria-pressed="false" title="Push to talk (or hold Space)">Talk</button>

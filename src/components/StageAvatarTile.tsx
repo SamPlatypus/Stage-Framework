@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { Volume2, VolumeX, MessageSquare } from 'lucide-react';
+import { Focus, MessageSquare, Volume2, VolumeX } from 'lucide-react';
 import {
   DEFAULT_VISEME_MAP,
   getActiveVisemeAt,
@@ -12,6 +12,7 @@ import {
   formatSpatialPanLabel,
   type SpatialMix,
 } from '../lib/spatialAudio';
+import type { TileCameraState } from '../lib/stageBlocking';
 import type { RigForgeCharacter, WindowRuntime } from '../lib/types';
 
 interface StageAvatarTileProps {
@@ -23,8 +24,11 @@ interface StageAvatarTileProps {
   spatialEnabled?: boolean;
   isDucked?: boolean;
   queuePosition?: number;
+  cameraState?: TileCameraState;
+  isPinnedSpotlight?: boolean;
   isFocused: boolean;
   onFocus: () => void;
+  onToggleSpotlight?: () => void;
   onStartDrag: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onStartResize: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onToggleMute: () => void;
@@ -40,8 +44,11 @@ export function StageAvatarTile({
   spatialEnabled = true,
   isDucked = false,
   queuePosition = 0,
+  cameraState = 'normal',
+  isPinnedSpotlight = false,
   isFocused,
   onFocus,
+  onToggleSpotlight,
   onStartDrag,
   onStartResize,
   onToggleMute,
@@ -113,6 +120,18 @@ export function StageAvatarTile({
   const tailIdleClass =
     skeleton.tailStyle !== 'none' && idleKind === 'tail-flick' ? 'anim-idle-tail-flick' : '';
 
+  const isCompactWidth = bounds.w < 275;
+  const isCompactHeight = bounds.h < 215;
+
+  const computedOpacity =
+    cameraState === 'dimmed' ? 0.42 : isDucked ? 0.76 : 1;
+  const computedTransform =
+    cameraState === 'spotlight'
+      ? 'scale(1.018)'
+      : cameraState === 'dimmed'
+        ? 'scale(0.965)'
+        : 'scale(1)';
+
   return (
     <section
       data-testid={`stage-tile-${character.id}`}
@@ -122,47 +141,81 @@ export function StageAvatarTile({
       data-gain={spatialMix ? String(spatialMix.gain) : '1'}
       data-ducked={isDucked ? 'true' : 'false'}
       data-queue-pos={String(queuePosition)}
+      data-camera={cameraState}
       aria-label={`${character.name} stage tile`}
       onPointerDown={onFocus}
-      className="group flex flex-col overflow-hidden rounded-2xl border bg-[#0E131B] text-slate-100 transition-shadow duration-200 max-md:!static max-md:!h-[300px] max-md:!w-full md:absolute"
+      className="group flex flex-col overflow-hidden rounded-2xl border bg-[#0E131B] text-slate-100 transition-all duration-200 max-md:!static max-md:!h-[300px] max-md:!w-full md:absolute"
       style={{
         left: `${bounds.x}px`,
         top: `${bounds.y}px`,
         width: `${bounds.w}px`,
         height: `${bounds.h}px`,
-        zIndex: bounds.z,
+        zIndex: cameraState === 'spotlight' ? bounds.z + 40 : bounds.z,
         background: habitat.backgroundCss,
-        opacity: isDucked ? 0.76 : 1,
-        borderColor: speakingActive
-          ? habitat.accentHex
-          : queuePosition > 0
-            ? `${habitat.accentHex}AA`
-            : isFocused
-              ? `${habitat.accentHex}CC`
-              : `${habitat.accentHex}66`,
-        boxShadow: speakingActive
-          ? `0 0 0 1px ${habitat.accentHex}, 0 0 ${Math.round(24 + amplitude * 22)}px ${habitat.accentHex}${isDucked ? '33' : '66'}`
-          : `0 10px 34px rgba(0,0,0,0.45), 0 0 18px ${habitat.accentHex}20`,
+        opacity: computedOpacity,
+        transform: computedTransform,
+        filter: cameraState === 'dimmed' ? 'saturate(0.68)' : 'none',
+        borderColor:
+          cameraState === 'spotlight' || speakingActive
+            ? habitat.accentHex
+            : queuePosition > 0
+              ? `${habitat.accentHex}AA`
+              : isFocused
+                ? `${habitat.accentHex}CC`
+                : `${habitat.accentHex}66`,
+        boxShadow:
+          cameraState === 'spotlight'
+            ? `0 0 0 2px ${habitat.accentHex}, 0 0 ${Math.round(34 + amplitude * 24)}px ${habitat.accentHex}88`
+            : speakingActive
+              ? `0 0 0 1px ${habitat.accentHex}, 0 0 ${Math.round(24 + amplitude * 22)}px ${habitat.accentHex}${isDucked ? '33' : '66'}`
+              : `0 10px 34px rgba(0,0,0,0.45), 0 0 18px ${habitat.accentHex}20`,
       }}
     >
       {/* Draggable Invisible/Subtle Header */}
       <div
         onPointerDown={onStartDrag}
-        className="flex h-8 shrink-0 cursor-move select-none items-center justify-between gap-2 px-3 pt-1.5 text-[11px] text-slate-300/90"
+        className="flex h-8 shrink-0 cursor-move select-none items-center justify-between gap-1.5 px-3 pt-1.5 text-[11px] text-slate-300/90"
       >
-        <span className="truncate font-mono text-[10px] tracking-wide text-slate-300/80">
+        <span className="min-w-0 truncate font-mono text-[10px] tracking-wide text-slate-300/80">
           {habitat.label}
           {panLabel ? ` · ${panLabel}` : ''}
         </span>
-        <span className="shrink-0 font-mono text-[10px] text-slate-400">
-          {speakingActive
-            ? isDucked
-              ? `Ducked · ${activeViseme.code}`
-              : `Speaking · ${activeViseme.code}`
-            : queuePosition > 0
-              ? `Queued #${queuePosition}`
-              : idleKind}
-        </span>
+        <div className="flex shrink-0 items-center gap-1.5">
+          <span className="font-mono text-[10px] text-slate-400">
+            {speakingActive
+              ? isDucked
+                ? `Ducked · ${activeViseme.code}`
+                : isCompactWidth
+                  ? activeViseme.code
+                  : `Speaking · ${activeViseme.code}`
+              : queuePosition > 0
+                ? `#${queuePosition}`
+                : isPinnedSpotlight
+                  ? 'Spot'
+                  : isCompactWidth
+                    ? ''
+                    : idleKind}
+          </span>
+          {onToggleSpotlight && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onToggleSpotlight();
+              }}
+              aria-label={isPinnedSpotlight ? `Release spotlight on ${character.name}` : `Spotlight ${character.name}`}
+              aria-pressed={isPinnedSpotlight}
+              title={isPinnedSpotlight ? 'Release camera spotlight' : 'Spotlight this speaker'}
+              className={`flex h-5 w-5 items-center justify-center rounded transition-colors ${
+                isPinnedSpotlight
+                  ? 'bg-blue-500/30 text-blue-200'
+                  : 'text-slate-400 hover:bg-white/10 hover:text-white'
+              }`}
+            >
+              <Focus className="h-3 w-3" aria-hidden="true" />
+            </button>
+          )}
+        </div>
       </div>
 
       {/* Central Avatar Render + Skeleton + Viseme Lip-Sync */}
@@ -213,7 +266,15 @@ export function StageAvatarTile({
 
           {/* Portrait Frame */}
           <div
-            className="relative h-[120px] w-[120px] shrink-0 overflow-hidden rounded-full border-2 bg-slate-900 sm:h-[132px] sm:w-[132px]"
+            className={`relative shrink-0 overflow-hidden rounded-full border-2 bg-slate-900 ${
+              isCompactHeight
+                ? 'h-[76px] w-[76px]'
+                : isCompactWidth
+                  ? 'h-[100px] w-[100px]'
+                  : bounds.w >= 410 && bounds.h >= 420
+                    ? 'h-[168px] w-[168px]'
+                    : 'h-[120px] w-[120px] sm:h-[132px] sm:w-[132px]'
+            }`}
             style={{
               borderColor: habitat.accentHex,
               boxShadow: speakingActive
@@ -256,7 +317,7 @@ export function StageAvatarTile({
       </div>
 
       {/* Tile Footer: Name Label + Mute / Speak Controls */}
-      <div className="flex shrink-0 items-center justify-between gap-2 bg-slate-950/65 px-3.5 py-2.5 backdrop-blur-md">
+      <div className="flex shrink-0 items-center justify-between gap-2 bg-slate-950/65 px-3 py-2 backdrop-blur-md">
         <div className="min-w-0">
           <p className="truncate text-sm font-semibold text-white">{character.name}</p>
           <p className="truncate text-[11px] text-slate-400">
@@ -271,10 +332,10 @@ export function StageAvatarTile({
             onClick={onSpeakSample}
             aria-label={`Speak line as ${character.name}`}
             title="Play voice & viseme lip-sync"
-            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/90 px-2.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-40"
+            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/90 px-2 text-[11px] font-medium text-slate-200 transition-colors hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-40"
           >
             <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
-            Speak
+            {!isCompactWidth && <span>Speak</span>}
           </button>
 
           <button
