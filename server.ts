@@ -1,5 +1,6 @@
 import express from 'express';
 import fs from 'fs';
+import os from 'os';
 import path from 'path';
 import { fileURLToPath } from 'url';
 import { DEFAULT_CHARACTERS } from './src/lib/defaultCharacters.ts';
@@ -381,6 +382,41 @@ async function startServer() {
       zeroCloud: true,
     });
   });
+
+  app.get('/api/launch-status', (_req, res) => {
+    const mem = process.memoryUsage();
+    const load = os.loadavg();
+    res.json({
+      ok: true,
+      uptimeSec: Math.round(process.uptime()),
+      memoryMb: Math.round(mem.rss / (1024 * 1024)),
+      cpuLoad1m: Number((load[0] ?? 0).toFixed(2)),
+      cpus: os.cpus().length,
+      tools: MCP_TOOLS.length,
+      standaloneUrl: '/desktop-os/index.html',
+    });
+  });
+
+  app.get('/api/desktop-os/files', (_req, res) => {
+    const dir = path.resolve(__dirname, 'public', 'desktop-os');
+    if (!fs.existsSync(dir)) {
+      res.json({ files: [] });
+      return;
+    }
+    const entries = fs.readdirSync(dir, { withFileTypes: true });
+    const files = entries
+      .filter((e) => e.isFile())
+      .map((e) => {
+        const stat = fs.statSync(path.join(dir, e.name));
+        return { name: e.name, bytes: stat.size };
+      });
+    res.json({ files, url: '/desktop-os/index.html' });
+  });
+
+  const desktopDir = path.resolve(__dirname, 'public', 'desktop-os');
+  if (fs.existsSync(desktopDir)) {
+    app.use('/desktop-os', express.static(desktopDir));
+  }
 
   app.post('/api/mcp', (req, res) => {
     const rpc = req.body as JsonRpcRequest;

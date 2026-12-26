@@ -1,0 +1,1272 @@
+import { useEffect, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react';
+import {
+  ChevronDown,
+  ChevronUp,
+  Download,
+  ExternalLink,
+  Grid,
+  LayoutGrid,
+  Mic,
+  MicOff,
+  Minus,
+  Plus,
+  Radio,
+  RotateCcw,
+  Send,
+  Settings,
+  Square,
+  Volume2,
+  VolumeX,
+  X,
+} from 'lucide-react';
+import { AgentAvatar } from './AgentAvatar';
+import { startLocalDictation, type SpeechRecognitionController } from '../lib/audioBridge';
+import { generateLocalLaunchScript } from '../lib/stageEngine';
+import type {
+  LocalServicesConfig,
+  RigForgeCharacter,
+  StageEvent,
+  WindowRuntime,
+} from '../lib/types';
+
+export type WindowStylePreset = 'glass' | 'retro' | 'flat' | 'terminal';
+
+interface WindowBounds {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  z: number;
+  minimized: boolean;
+  maximized: boolean;
+  ragOpen: boolean;
+  settingsOpen: boolean;
+}
+
+interface DesktopThemeState {
+  style: WindowStylePreset;
+  accent: string;
+  bgImage: string;
+  customCss: string;
+  snapGrid: boolean;
+}
+
+const BOUNDS_KEY = 'stage-os-bounds-v1';
+const DESKTOP_THEME_KEY = 'stage-os-theme-v1';
+const GRID_SIZE = 24;
+
+const ACCENTS = [
+  { hex: '#3b82f6', label: 'Cobalt' },
+  { hex: '#10b981', label: 'Emerald' },
+  { hex: '#f59e0b', label: 'Amber' },
+  { hex: '#06b6d4', label: 'Cyan' },
+  { hex: '#ec4899', label: 'Rose' },
+  { hex: '#64748b', label: 'Slate' },
+];
+
+const DEFAULT_THEME: DesktopThemeState = {
+  style: 'glass',
+  accent: '#3b82f6',
+  bgImage: '',
+  customCss: '',
+  snapGrid: false,
+};
+
+function computeTiled(windows: WindowRuntime[], width: number, height: number): Record<string, WindowBounds> {
+  const startX = width > 820 ? 92 : 16;
+  const availW = Math.max(320, width - startX - 18);
+  const availH = Math.max(260, height - 32);
+  const cols = windows.length <= 1 ? 1 : 2;
+  const rows = Math.max(1, Math.ceil(windows.length / cols));
+  const gap = 14;
+  const winW = Math.max(290, Math.floor((availW - gap * (cols - 1)) / cols));
+  const winH = Math.max(240, Math.floor((availH - gap * (rows - 1)) / rows));
+
+  const map: Record<string, WindowBounds> = {};
+  windows.forEach((win, i) => {
+    const col = i % cols;
+    const row = Math.floor(i / cols);
+    map[win.windowId] = {
+      x: startX + col * (winW + gap),
+      y: 14 + row * (winH + gap),
+      w: winW,
+      h: winH,
+      z: 10 + i,
+      minimized: false,
+      maximized: false,
+      ragOpen: false,
+      settingsOpen: false,
+    };
+  });
+  return map;
+}
+
+interface DesktopOsViewProps {
+  windows: WindowRuntime[];
+  characters: RigForgeCharacter[];
+  events: StageEvent[];
+  activeBroadcast: string;
+  themeMode: 'light' | 'dark';
+  services: LocalServicesConfig;
+  isDispatching: boolean;
+  onToggleThemeMode: (mode: 'light' | 'dark') => void;
+  onDispatchPrompt: (text: string, mode: 'prompt' | 'broadcast', targetWindowId: 'all' | string) => void;
+  onToggleMute: (windowId: string) => void;
+  onSpeak: (windowId: string, text: string) => void;
+  onRemoveWindow: (windowId: string) => void;
+  onMountCharacter: (characterId: string) => void;
+  onUpdateCharacter: (char: RigForgeCharacter) => void;
+  onRestoreDefaults: () => void;
+  onClearBroadcast: () => void;
+  onNavigateTab: (tab: 'rigforge' | 'mcp' | 'architecture') => void;
+}
+
+export function DesktopOsView({
+  windows,
+  characters,
+  events,
+  activeBroadcast,
+  themeMode,
+  services,
+  isDispatching,
+  onToggleThemeMode,
+  onDispatchPrompt,
+  onToggleMute,
+  onSpeak,
+  onRemoveWindow,
+  onMountCharacter,
+  onUpdateCharacter,
+  onRestoreDefaults,
+  onClearBroadcast,
+  onNavigateTab,
+}: DesktopOsViewProps) {
+  const desktopRef = useRef<HTMLDivElement | null>(null);
+  const zCounterRef = useRef(40);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [menuTab, setMenuTab] = useState<'stage' | 'add' | 'themes' | 'models' | 'servers'>('stage');
+  const [broadcastDraft, setBroadcastDraft] = useState('');
+  const [focusedId, setFocusedId] = useState<string | null>(() => windows[0]?.windowId ?? null);
+  const [drafts, setDrafts] = useState<Record<string, string>>({});
+  const [dictatingWinId, setDictatingWinId] = useState<string | null>(null);
+  const sttRef = useRef<SpeechRecognitionController | null>(null);
+  const [hostMetrics, setHostMetrics] = useState<{ memoryMb: number; cpuLoad1m: number } | null>(null);
+  const [clock, setClock] = useState(() =>
+    new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+  );
+  const [probeRows, setProbeRows] = useState<Array<{ label: string; detail: string; ok: boolean }>>([]);
+  const [probing, setProbing] = useState(false);
+
+  const [osTheme, setOsTheme] = useState<DesktopThemeState>(() => {
+    try {
+      const saved = localStorage.getItem(DESKTOP_THEME_KEY);
+      return saved ? { ...DEFAULT_THEME, ...(JSON.parse(saved) as Partial<DesktopThemeState>) } : DEFAULT_THEME;
+    } catch {
+      return DEFAULT_THEME;
+    }
+  });
+
+  const [boundsMap, setBoundsMap] = useState<Record<string, WindowBounds>>(() => {
+    try {
+      const saved = localStorage.getItem(BOUNDS_KEY);
+      if (saved) return JSON.parse(saved) as Record<string, WindowBounds>;
+    } catch {
+      // ignore
+    }
+    return computeTiled(windows, 1180, 680);
+  });
+
+  // Sync newly mounted windows with default cascaded positions
+  useEffect(() => {
+    setBoundsMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      windows.forEach((win, i) => {
+        if (!next[win.windowId]) {
+          const offset = (i % 5) * 28;
+          next[win.windowId] = {
+            x: 100 + offset,
+            y: 28 + offset,
+            w: 480,
+            h: 310,
+            z: ++zCounterRef.current,
+            minimized: false,
+            maximized: false,
+            ragOpen: false,
+            settingsOpen: false,
+          };
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
+  }, [windows]);
+
+  // Persist bounds & theme
+  useEffect(() => {
+    try {
+      localStorage.setItem(BOUNDS_KEY, JSON.stringify(boundsMap));
+    } catch {
+      // ignore
+    }
+  }, [boundsMap]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(DESKTOP_THEME_KEY, JSON.stringify(osTheme));
+    } catch {
+      // ignore
+    }
+  }, [osTheme]);
+
+  // Inject custom CSS theme safely into dedicated <style> element
+  useEffect(() => {
+    let styleEl = document.getElementById('stage-os-custom-css') as HTMLStyleElement | null;
+    if (!styleEl) {
+      styleEl = document.createElement('style');
+      styleEl.id = 'stage-os-custom-css';
+      document.head.appendChild(styleEl);
+    }
+    styleEl.textContent = osTheme.customCss || '';
+  }, [osTheme.customCss]);
+
+  // Clock & real local host telemetry for System Tray
+  useEffect(() => {
+    const clockTimer = setInterval(() => {
+      setClock(new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }));
+    }, 15000);
+
+    const fetchMetrics = async () => {
+      try {
+        const res = await fetch('/api/launch-status');
+        if (!res.ok) return;
+        const data = (await res.json()) as { memoryMb?: number; cpuLoad1m?: number };
+        if (typeof data.memoryMb === 'number') {
+          setHostMetrics({ memoryMb: data.memoryMb, cpuLoad1m: data.cpuLoad1m ?? 0 });
+        }
+      } catch {
+        // ignore
+      }
+    };
+    void fetchMetrics();
+    const metricTimer = setInterval(() => void fetchMetrics(), 15000);
+
+    return () => {
+      clearInterval(clockTimer);
+      clearInterval(metricTimer);
+    };
+  }, []);
+
+  // Re-tile cleanly on first mount when viewport size is known if bounds never customized
+  const hasTiledRef = useRef(false);
+  useEffect(() => {
+    if (hasTiledRef.current) return;
+    hasTiledRef.current = true;
+    const saved = localStorage.getItem(BOUNDS_KEY);
+    if (!saved && desktopRef.current) {
+      const rect = desktopRef.current.getBoundingClientRect();
+      if (rect.width > 400 && rect.height > 300) {
+        setBoundsMap(computeTiled(windows, rect.width, rect.height));
+      }
+    }
+  }, [windows]);
+
+  const bringToFront = (windowId: string) => {
+    setFocusedId(windowId);
+    setBoundsMap((prev) => {
+      const current = prev[windowId];
+      if (!current) return prev;
+      zCounterRef.current += 1;
+      return {
+        ...prev,
+        [windowId]: { ...current, z: zCounterRef.current, minimized: false },
+      };
+    });
+  };
+
+  const snap = (val: number) => (osTheme.snapGrid ? Math.round(val / GRID_SIZE) * GRID_SIZE : Math.round(val));
+
+  const startDrag = (e: ReactPointerEvent<HTMLDivElement>, windowId: string) => {
+    if ((e.target as HTMLElement).closest('button') || window.innerWidth < 768) return;
+    const current = boundsMap[windowId];
+    if (!current || current.maximized) return;
+    e.preventDefault();
+    bringToFront(windowId);
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origX = current.x;
+    const origY = current.y;
+
+    const handleMove = (ev: PointerEvent) => {
+      const rect = desktopRef.current?.getBoundingClientRect();
+      const maxX = rect ? Math.max(0, rect.width - 140) : 1400;
+      const maxY = rect ? Math.max(0, rect.height - 60) : 800;
+      const nx = Math.max(0, Math.min(maxX, snap(origX + (ev.clientX - startX))));
+      const ny = Math.max(0, Math.min(maxY, snap(origY + (ev.clientY - startY))));
+      setBoundsMap((prev) => ({
+        ...prev,
+        [windowId]: { ...prev[windowId], x: nx, y: ny },
+      }));
+    };
+
+    const handleUp = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+  };
+
+  const startResize = (e: ReactPointerEvent<HTMLDivElement>, windowId: string) => {
+    if (window.innerWidth < 768) return;
+    const current = boundsMap[windowId];
+    if (!current || current.maximized) return;
+    e.preventDefault();
+    e.stopPropagation();
+    bringToFront(windowId);
+
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const origW = current.w;
+    const origH = current.h;
+
+    const handleMove = (ev: PointerEvent) => {
+      const nw = Math.max(300, snap(origW + (ev.clientX - startX)));
+      const nh = Math.max(220, snap(origH + (ev.clientY - startY)));
+      setBoundsMap((prev) => ({
+        ...prev,
+        [windowId]: { ...prev[windowId], w: nw, h: nh },
+      }));
+    };
+
+    const handleUp = () => {
+      window.removeEventListener('pointermove', handleMove);
+      window.removeEventListener('pointerup', handleUp);
+    };
+
+    window.addEventListener('pointermove', handleMove);
+    window.addEventListener('pointerup', handleUp);
+  };
+
+  const tileAll = () => {
+    const rect = desktopRef.current?.getBoundingClientRect() ?? { width: 1200, height: 680 };
+    const next = computeTiled(windows, rect.width, rect.height);
+    setBoundsMap(next);
+  };
+
+  const updateBoundFlag = (windowId: string, patch: Partial<WindowBounds>) => {
+    setBoundsMap((prev) => {
+      const cur = prev[windowId];
+      if (!cur) return prev;
+      return { ...prev, [windowId]: { ...cur, ...patch } };
+    });
+  };
+
+  const handleWindowSend = (e: FormEvent, windowId: string) => {
+    e.preventDefault();
+    const text = (drafts[windowId] ?? '').trim();
+    if (!text || isDispatching) return;
+    setDrafts((prev) => ({ ...prev, [windowId]: '' }));
+    onDispatchPrompt(text, 'prompt', windowId);
+  };
+
+  const handleVoiceToggle = (windowId: string) => {
+    if (dictatingWinId === windowId && sttRef.current) {
+      sttRef.current.stop();
+      setDictatingWinId(null);
+      sttRef.current = null;
+      return;
+    }
+    setDictatingWinId(windowId);
+    const ctrl = startLocalDictation({
+      onTranscript: (text) => {
+        setDrafts((prev) => ({ ...prev, [windowId]: prev[windowId] ? `${prev[windowId]} ${text}` : text }));
+      },
+      onError: () => {
+        setDictatingWinId(null);
+      },
+      onEnd: () => {
+        setDictatingWinId(null);
+        sttRef.current = null;
+      },
+    });
+    if (ctrl) sttRef.current = ctrl;
+  };
+
+  const runServerProbe = async () => {
+    setProbing(true);
+    const rows: Array<{ label: string; detail: string; ok: boolean }> = [];
+    try {
+      const mcp = await fetch('/api/mcp', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'tools/list' }),
+      });
+      const json = (await mcp.json()) as { result?: { tools?: unknown[] } };
+      rows.push({
+        label: 'MCP Router (/api/mcp)',
+        detail: mcp.ok ? `Online · ${json.result?.tools?.length ?? 0} tools` : `HTTP ${mcp.status}`,
+        ok: mcp.ok,
+      });
+    } catch {
+      rows.push({ label: 'MCP Router (/api/mcp)', detail: 'Offline', ok: false });
+    }
+
+    for (const c of characters) {
+      try {
+        const res = await fetch('/api/llama/health', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ endpointUrl: c.model.endpointUrl }),
+        });
+        const data = (await res.json()) as { reachable?: boolean; latencyMs?: number };
+        rows.push({
+          label: `${c.name} (llama.cpp)`,
+          detail: data.reachable ? `Online · ${data.latencyMs}ms` : 'Offline (sim)',
+          ok: Boolean(data.reachable),
+        });
+      } catch {
+        rows.push({ label: `${c.name} (llama.cpp)`, detail: 'Offline (sim)', ok: false });
+      }
+    }
+    setProbeRows(rows);
+    setProbing(false);
+  };
+
+  const downloadLaunchScript = () => {
+    const script = generateLocalLaunchScript(characters, services);
+    const blob = new Blob([script], { type: 'text/x-shellscript' });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = 'launch-stage-local.sh';
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const charById = new Map(characters.map((c) => [c.id, c]));
+  const totalTokens = events.reduce((acc, ev) => acc + Math.max(4, Math.round(ev.text.length / 4)), 0);
+  const visibleCount = windows.filter((w) => !boundsMap[w.windowId]?.minimized).length;
+
+  const isRetro = osTheme.style === 'retro';
+  const isGlass = osTheme.style === 'glass';
+  const isTerminal = osTheme.style === 'terminal';
+
+  const getWindowClass = (isFocused: boolean) => {
+    if (isRetro) {
+      return themeMode === 'light'
+        ? `rounded-none border-2 border-t-white border-l-white border-r-[#404040] border-b-[#404040] bg-[#c0c0c0] text-black shadow-[2px_2px_0_rgba(0,0,0,0.55)]`
+        : `rounded-none border-2 border-t-slate-400 border-l-slate-400 border-r-black border-b-black bg-[#1e242c] text-slate-100 shadow-[2px_2px_0_rgba(0,0,0,0.7)]`;
+    }
+    if (isTerminal) {
+      return `rounded-[2px] border font-mono ${isFocused ? 'border-emerald-400' : 'border-emerald-500/40'} bg-[#06100a] text-emerald-100`;
+    }
+    if (isGlass) {
+      return `rounded-xl border backdrop-blur-xl ${
+        isFocused ? 'border-slate-300/60 dark:border-slate-500/70' : 'border-slate-300/35 dark:border-slate-700/70'
+      } bg-white/80 dark:bg-[#131a24]/82 shadow-2xl`;
+    }
+    return `rounded-lg border ${
+      isFocused ? 'border-blue-500/70' : 'border-slate-300 dark:border-slate-800'
+    } bg-white dark:bg-[#161b22] shadow-lg`;
+  };
+
+  return (
+    <div
+      data-os-style={osTheme.style}
+      className="relative flex h-[calc(100vh-3.5rem)] w-full flex-col overflow-hidden"
+      style={{ '--os-accent': osTheme.accent } as React.CSSProperties}
+    >
+      {/* Desktop Surface */}
+      <div
+        ref={desktopRef}
+        onPointerDown={(e) => {
+          if (!(e.target as HTMLElement).closest('[data-command-menu]') && !(e.target as HTMLElement).closest('[data-start-btn]')) {
+            setMenuOpen(false);
+          }
+        }}
+        className={`relative flex-1 overflow-y-auto md:overflow-hidden ${
+          isTerminal
+            ? 'bg-[#040805]'
+            : isRetro && themeMode === 'light'
+              ? 'bg-[#008080]'
+              : themeMode === 'dark'
+                ? 'bg-[#0B0F14]'
+                : 'bg-[#DCE6F2]'
+        }`}
+        style={
+          osTheme.bgImage
+            ? { backgroundImage: `url("${osTheme.bgImage}")`, backgroundSize: 'cover', backgroundPosition: 'center' }
+            : !isRetro && !isTerminal && themeMode === 'dark'
+              ? {
+                  backgroundImage:
+                    'radial-gradient(circle at 18% 18%, rgba(59,130,246,0.14), transparent 45%), radial-gradient(circle at 82% 76%, rgba(16,185,129,0.08), transparent 40%)',
+                }
+              : undefined
+        }
+      >
+        {/* Snap-to-grid subtle guide */}
+        {osTheme.snapGrid && (
+          <div
+            aria-hidden="true"
+            className="pointer-events-none absolute inset-0"
+            style={{
+              backgroundImage:
+                'linear-gradient(to right, rgba(148,163,184,0.12) 1px, transparent 1px), linear-gradient(to bottom, rgba(148,163,184,0.12) 1px, transparent 1px)',
+              backgroundSize: `${GRID_SIZE}px ${GRID_SIZE}px`,
+            }}
+          />
+        )}
+
+        {/* Left Desktop Shortcut Column (Desktop only) */}
+        <div className="absolute left-3 top-3 z-[2] hidden flex-col gap-2 md:flex">
+          {[
+            { label: 'Command', icon: LayoutGrid, action: () => { setMenuTab('stage'); setMenuOpen(true); } },
+            { label: 'Tile All', icon: Grid, action: tileAll },
+            { label: 'Add Bot', icon: Plus, action: () => { setMenuTab('add'); setMenuOpen(true); } },
+            { label: 'Themes', icon: Settings, action: () => { setMenuTab('themes'); setMenuOpen(true); } },
+            { label: 'Standalone', icon: ExternalLink, action: () => window.location.assign('/desktop-os/index.html') },
+          ].map((s) => {
+            const Icon = s.icon;
+            return (
+              <button
+                key={s.label}
+                type="button"
+                onClick={s.action}
+                className={`flex w-[68px] flex-col items-center gap-1 rounded-md px-1 py-2 text-[11px] font-medium transition-colors hover:bg-white/20 ${
+                  isRetro && themeMode === 'light'
+                    ? 'text-white'
+                    : isTerminal
+                      ? 'text-emerald-200'
+                      : 'text-slate-900 dark:text-slate-100'
+                }`}
+              >
+                <span className="flex h-8 w-8 items-center justify-center rounded-lg border border-slate-400/35 bg-white/75 text-slate-800 backdrop-blur-sm dark:border-slate-600/50 dark:bg-slate-900/75 dark:text-slate-100">
+                  <Icon className="h-4 w-4" aria-hidden="true" />
+                </span>
+                <span className="truncate drop-shadow-xs">{s.label}</span>
+              </button>
+            );
+          })}
+        </div>
+
+        {/* Floating Broadcast Cue Banner */}
+        {activeBroadcast && (
+          <div className="sticky top-2 z-[600] mx-auto mt-2 flex w-[min(640px,calc(100%-24px))] items-center justify-between gap-3 rounded-lg border border-blue-500/60 bg-slate-950/88 px-3.5 py-2 text-xs text-slate-100 backdrop-blur-md">
+            <p className="truncate">
+              <strong className="font-semibold text-blue-400">Director Broadcast:</strong> {activeBroadcast}
+            </p>
+            <button
+              type="button"
+              onClick={onClearBroadcast}
+              className="shrink-0 rounded px-2 py-0.5 text-[11px] font-medium text-slate-200 hover:bg-white/15"
+            >
+              Clear
+            </button>
+          </div>
+        )}
+
+        {/* Windows Canvas */}
+        <div className="relative flex flex-col gap-3 p-3 pb-16 md:block md:h-full md:p-0">
+          {windows.map((win) => {
+            const char = charById.get(win.characterId);
+            const b = boundsMap[win.windowId];
+            if (!char || !b || b.minimized) return null;
+
+            const isFocused = focusedId === win.windowId;
+            const winEvents = events.filter(
+              (ev) =>
+                ev.kind === 'director_broadcast' ||
+                (ev.kind === 'user_prompt' && (ev.target === 'all' || ev.target === win.windowId)) ||
+                (ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId),
+            );
+
+            return (
+              <section
+                key={win.windowId}
+                data-testid={`os-window-${char.id}`}
+                aria-label={`${char.name} window`}
+                onPointerDown={() => bringToFront(win.windowId)}
+                className={`flex flex-col overflow-hidden md:absolute ${getWindowClass(isFocused)} ${
+                  b.maximized ? 'md:!inset-0 md:!h-full md:!w-full md:!rounded-none' : 'min-h-[300px] md:min-h-[220px]'
+                }`}
+                style={{
+                  left: b.maximized ? 0 : `${b.x}px`,
+                  top: b.maximized ? 0 : `${b.y}px`,
+                  width: b.maximized ? '100%' : `${b.w}px`,
+                  height: b.maximized ? '100%' : `${b.h}px`,
+                  zIndex: b.z,
+                  borderColor: isFocused && !isRetro ? osTheme.accent : undefined,
+                }}
+              >
+                {/* Draggable Window Titlebar */}
+                <div
+                  onPointerDown={(e) => startDrag(e, win.windowId)}
+                  className={`flex h-9 shrink-0 cursor-move select-none items-center justify-between gap-2 px-2.5 ${
+                    isRetro
+                      ? 'text-white'
+                      : isTerminal
+                        ? 'border-b border-emerald-500/35 bg-[#0a1910]'
+                        : 'border-b border-slate-200/80 bg-slate-100/90 dark:border-slate-700/70 dark:bg-slate-900/90'
+                  }`}
+                  style={isRetro ? { backgroundColor: osTheme.accent } : undefined}
+                >
+                  <div className="flex min-w-0 items-center gap-2">
+                    <AgentAvatar
+                      src={char.appearance.avatarUrl}
+                      name={char.name}
+                      silhouette={char.appearance.silhouette}
+                      accentTone={char.appearance.accentTone}
+                      speaking={win.speaking}
+                      size="sm"
+                    />
+                    <span className="truncate text-xs font-semibold">{char.name}</span>
+                    <span className={`hidden shrink-0 text-[10px] sm:inline ${isRetro ? 'text-white/85' : 'text-slate-500 dark:text-slate-400'}`}>
+                      {char.role === 'director' ? 'Director' : char.model.modelClass}
+                    </span>
+                  </div>
+
+                  <div className="flex shrink-0 items-center gap-0.5">
+                    <button
+                      type="button"
+                      onClick={() => onToggleMute(win.windowId)}
+                      aria-label={win.muted ? `Unmute ${char.name}` : `Mute ${char.name}`}
+                      className="flex h-6 w-6 items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/10"
+                    >
+                      {win.muted ? <VolumeX className="h-3.5 w-3.5" /> : <Volume2 className="h-3.5 w-3.5" />}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateBoundFlag(win.windowId, { settingsOpen: !b.settingsOpen })}
+                      aria-label={`Settings for ${char.name}`}
+                      className="flex h-6 w-6 items-center justify-center rounded hover:bg-black/10 dark:hover:bg-white/10"
+                    >
+                      <Settings className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateBoundFlag(win.windowId, { minimized: true })}
+                      aria-label={`Minimize ${char.name}`}
+                      className="hidden h-6 w-6 items-center justify-center rounded hover:bg-black/10 md:flex dark:hover:bg-white/10"
+                    >
+                      <Minus className="h-3.5 w-3.5" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => updateBoundFlag(win.windowId, { maximized: !b.maximized })}
+                      aria-label={b.maximized ? `Restore ${char.name}` : `Maximize ${char.name}`}
+                      className="hidden h-6 w-6 items-center justify-center rounded hover:bg-black/10 md:flex dark:hover:bg-white/10"
+                    >
+                      <Square className="h-3 w-3" />
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => onRemoveWindow(win.windowId)}
+                      aria-label={`Close ${char.name}`}
+                      className="flex h-6 w-6 items-center justify-center rounded hover:bg-rose-500/25 hover:text-rose-400"
+                    >
+                      <X className="h-3.5 w-3.5" />
+                    </button>
+                  </div>
+                </div>
+
+                {/* Per-Window Settings Gear Drawer */}
+                {b.settingsOpen && (
+                  <div className="grid grid-cols-1 gap-2 border-b border-slate-200 bg-slate-50 px-3 py-2.5 text-[11px] dark:border-slate-800 dark:bg-slate-900">
+                    <div className="flex items-center gap-2">
+                      <label className="w-16 shrink-0 text-slate-500">Backend</label>
+                      <select
+                        value={char.model.engine}
+                        onChange={(e) =>
+                          onUpdateCharacter({
+                            ...char,
+                            model: { ...char.model, engine: e.target.value as 'local-sim' | 'llama.cpp' },
+                          })
+                        }
+                        className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <option value="local-sim">local-sim</option>
+                        <option value="llama.cpp">llama.cpp</option>
+                      </select>
+                    </div>
+                    <div className="flex items-center gap-2">
+                      <label className="w-16 shrink-0 text-slate-500">Endpoint</label>
+                      <input
+                        type="url"
+                        value={char.model.endpointUrl}
+                        onChange={(e) =>
+                          onUpdateCharacter({ ...char, model: { ...char.model, endpointUrl: e.target.value } })
+                        }
+                        className="flex-1 rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                      />
+                    </div>
+                  </div>
+                )}
+
+                {/* Meta & Expandable RAG Context Toggle */}
+                <div
+                  className={`flex shrink-0 items-center justify-between gap-2 border-b px-3 py-1 text-[10.5px] ${
+                    isRetro && themeMode === 'light'
+                      ? 'border-[#808080] bg-[#d4d0c8] text-neutral-800'
+                      : isTerminal
+                        ? 'border-emerald-500/25 bg-[#040c07] text-emerald-300/80'
+                        : 'border-slate-200/70 text-slate-500 dark:border-slate-800/80 dark:text-slate-400'
+                  }`}
+                >
+                  <span className="truncate font-mono">
+                    {win.busy ? 'Generating...' : `${char.model.engine} · ${char.title}`}
+                  </span>
+                  <button
+                    type="button"
+                    onClick={() => updateBoundFlag(win.windowId, { ragOpen: !b.ragOpen })}
+                    className="inline-flex shrink-0 items-center gap-0.5 font-semibold"
+                    style={{ color: osTheme.accent }}
+                  >
+                    RAG ({char.knowledgeBase.length})
+                    {b.ragOpen ? <ChevronUp className="h-3 w-3" /> : <ChevronDown className="h-3 w-3" />}
+                  </button>
+                </div>
+
+                {b.ragOpen && (
+                  <div className="max-h-28 shrink-0 overflow-y-auto border-b border-slate-200/70 bg-slate-50/90 px-3 py-2 text-[11px] dark:border-slate-800 dark:bg-slate-950/70">
+                    {char.knowledgeBase.map((entry) => (
+                      <div key={entry.id} className="mb-1.5 border-b border-dashed border-slate-200 pb-1.5 last:mb-0 last:border-b-0 last:pb-0 dark:border-slate-800">
+                        <p className="font-semibold">{entry.title}</p>
+                        <p className="text-slate-500 dark:text-slate-400">{entry.content}</p>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {/* Chat Viewport */}
+                <div className="flex flex-1 flex-col gap-2 overflow-y-auto p-3">
+                  {winEvents.length === 0 ? (
+                    <div
+                      className={`rounded-lg border border-dashed p-2.5 text-xs ${
+                        isRetro && themeMode === 'light'
+                          ? 'rounded-none border-[#606060] bg-white text-neutral-800'
+                          : isTerminal
+                            ? 'rounded-[2px] border-emerald-500/40 bg-[#040a06] text-emerald-200/85'
+                            : 'border-slate-300/80 text-slate-500 dark:border-slate-700/80 dark:text-slate-400'
+                      }`}
+                    >
+                      {char.appearance.idleMood}. Send a message below or open Command to broadcast across the stage.
+                    </div>
+                  ) : (
+                    winEvents.slice(-8).map((ev) => {
+                      const isUser = ev.kind === 'user_prompt';
+                      const isCue = ev.kind === 'director_broadcast';
+                      return (
+                        <div
+                          key={ev.id}
+                          className={`rounded-lg border px-2.5 py-2 text-xs leading-relaxed ${
+                            isUser
+                              ? 'ml-auto max-w-[88%] border-blue-500/40 bg-blue-500/12'
+                              : isCue
+                                ? 'border-dashed border-amber-500/50 bg-amber-500/10'
+                                : 'border-slate-200/80 bg-slate-100/75 dark:border-slate-700/60 dark:bg-slate-900/70'
+                          }`}
+                        >
+                          <div className="mb-0.5 flex items-center justify-between gap-2 text-[10px] text-slate-500 dark:text-slate-400">
+                            <span className="font-semibold">{ev.sourceName}</span>
+                            {ev.kind === 'agent_output' && (
+                              <button
+                                type="button"
+                                disabled={win.muted}
+                                onClick={() => onSpeak(win.windowId, ev.text)}
+                                className="font-medium hover:underline disabled:opacity-40"
+                                style={{ color: osTheme.accent }}
+                              >
+                                Speak
+                              </button>
+                            )}
+                          </div>
+                          <p>{ev.text}</p>
+                        </div>
+                      );
+                    })
+                  )}
+                </div>
+
+                {/* Input Field with Voice / Text Toggle */}
+                <form
+                  onSubmit={(e) => handleWindowSend(e, win.windowId)}
+                  className="flex shrink-0 items-center gap-1.5 border-t border-slate-200/80 bg-slate-100/70 p-2 dark:border-slate-800 dark:bg-slate-900/80"
+                >
+                  <input
+                    type="text"
+                    value={drafts[win.windowId] ?? ''}
+                    onChange={(e) => setDrafts((prev) => ({ ...prev, [win.windowId]: e.target.value }))}
+                    placeholder={`Message ${char.name}...`}
+                    aria-label={`Message ${char.name}`}
+                    className="min-w-0 flex-1 rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs text-slate-900 placeholder:text-slate-400 focus:outline-none dark:border-slate-700 dark:bg-slate-950 dark:text-slate-100"
+                  />
+                  <button
+                    type="button"
+                    onClick={() => handleVoiceToggle(win.windowId)}
+                    aria-label={`Voice input for ${char.name}`}
+                    className={`flex h-7 w-7 shrink-0 items-center justify-center rounded-md border transition-colors ${
+                      dictatingWinId === win.windowId
+                        ? 'border-rose-500 bg-rose-500/20 text-rose-400'
+                        : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-950 dark:text-slate-300'
+                    }`}
+                  >
+                    {dictatingWinId === win.windowId ? <MicOff className="h-3.5 w-3.5" /> : <Mic className="h-3.5 w-3.5" />}
+                  </button>
+                  <button
+                    type="submit"
+                    disabled={isDispatching}
+                    aria-label={`Send to ${char.name}`}
+                    className="flex h-7 shrink-0 items-center gap-1 rounded-md px-2.5 text-xs font-semibold text-white transition-opacity hover:opacity-90 disabled:opacity-45"
+                    style={{ backgroundColor: osTheme.accent }}
+                  >
+                    <Send className="h-3 w-3" />
+                  </button>
+                </form>
+
+                {/* Resize Handle */}
+                {!b.maximized && (
+                  <div
+                    onPointerDown={(e) => startResize(e, win.windowId)}
+                    aria-hidden="true"
+                    className="absolute bottom-0 right-0 hidden h-3.5 w-3.5 cursor-nwse-resize md:block"
+                    style={{
+                      background:
+                        'linear-gradient(135deg, transparent 52%, rgba(148,163,184,0.55) 52%, rgba(148,163,184,0.55) 66%, transparent 66%, transparent 80%, rgba(148,163,184,0.55) 80%)',
+                    }}
+                  />
+                )}
+              </section>
+            );
+          })}
+        </div>
+
+        {/* Command Center Start Menu */}
+        {menuOpen && (
+          <div
+            data-command-menu
+            role="dialog"
+            aria-label="Command Center Menu"
+            className="fixed bottom-12 left-3 z-[950] flex max-h-[calc(100vh-8rem)] w-[min(430px,calc(100vw-24px))] flex-col overflow-hidden rounded-xl border border-slate-300 bg-white/95 shadow-2xl backdrop-blur-xl lg:left-[248px] dark:border-slate-700 dark:bg-[#131A24]/95"
+          >
+            <div className="flex items-center justify-between border-b border-slate-200 bg-slate-100/90 px-4 py-3 dark:border-slate-800 dark:bg-slate-900/90">
+              <div>
+                <h2 className="text-sm font-semibold">Command Center</h2>
+                <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                  Stage Manager · Theme Engine · Standalone Launcher
+                </p>
+              </div>
+              <button
+                type="button"
+                onClick={() => setMenuOpen(false)}
+                aria-label="Close Command Center"
+                className="flex h-7 w-7 items-center justify-center rounded-md hover:bg-slate-200 dark:hover:bg-slate-800"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className="flex gap-1 overflow-x-auto border-b border-slate-200 px-3 pt-2 dark:border-slate-800">
+              {(
+                [
+                  { id: 'stage', label: 'Stage' },
+                  { id: 'add', label: 'Add Bot' },
+                  { id: 'themes', label: 'Theme' },
+                  { id: 'models', label: 'Models' },
+                  { id: 'servers', label: 'Servers' },
+                ] as const
+              ).map((t) => (
+                <button
+                  key={t.id}
+                  type="button"
+                  onClick={() => setMenuTab(t.id)}
+                  className={`whitespace-nowrap border-b-2 px-3 py-2 text-xs font-semibold transition-colors ${
+                    menuTab === t.id
+                      ? 'border-blue-500 text-slate-900 dark:text-white'
+                      : 'border-transparent text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
+                  }`}
+                >
+                  {t.label}
+                </button>
+              ))}
+            </div>
+
+            <div className="flex-1 space-y-3 overflow-y-auto p-4 text-xs">
+              {menuTab === 'stage' && (
+                <>
+                  <div className="space-y-2">
+                    <label className="font-semibold text-slate-600 dark:text-slate-300">
+                      Broadcast Directive to Stage
+                    </label>
+                    <textarea
+                      rows={2}
+                      value={broadcastDraft}
+                      onChange={(e) => setBroadcastDraft(e.target.value)}
+                      placeholder="Issue a one-way Director cue to every window..."
+                      className="w-full rounded-lg border border-slate-300 bg-slate-50 p-2.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                    <div className="flex flex-wrap gap-2">
+                      <button
+                        type="button"
+                        onClick={() => {
+                          if (!broadcastDraft.trim()) return;
+                          onDispatchPrompt(broadcastDraft.trim(), 'broadcast', 'all');
+                          setBroadcastDraft('');
+                          setMenuOpen(false);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-lg px-3 py-1.5 font-semibold text-white"
+                        style={{ backgroundColor: osTheme.accent }}
+                      >
+                        <Radio className="h-3.5 w-3.5" />
+                        Broadcast
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          tileAll();
+                          setMenuOpen(false);
+                        }}
+                        className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold dark:border-slate-700"
+                      >
+                        Tile All
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onRestoreDefaults();
+                          setMenuOpen(false);
+                        }}
+                        className="inline-flex items-center gap-1 rounded-lg border border-rose-500/40 px-3 py-1.5 font-semibold text-rose-500"
+                      >
+                        <RotateCcw className="h-3 w-3" />
+                        Reset
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="flex items-center justify-between border-t border-slate-200 pt-3 dark:border-slate-800">
+                    <label className="inline-flex cursor-pointer items-center gap-2">
+                      <input
+                        type="checkbox"
+                        checked={osTheme.snapGrid}
+                        onChange={(e) => setOsTheme((prev) => ({ ...prev, snapGrid: e.target.checked }))}
+                      />
+                      <span>Snap windows to 24px grid</span>
+                    </label>
+                    <a
+                      href="/desktop-os/index.html"
+                      className="inline-flex items-center gap-1 font-semibold hover:underline"
+                      style={{ color: osTheme.accent }}
+                    >
+                      Standalone HTML
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                </>
+              )}
+
+              {menuTab === 'add' && (
+                <div className="space-y-2">
+                  {characters.map((char) => (
+                    <div
+                      key={char.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 p-2.5 dark:border-slate-800"
+                    >
+                      <div className="flex min-w-0 items-center gap-2.5">
+                        <AgentAvatar
+                          src={char.appearance.avatarUrl}
+                          name={char.name}
+                          silhouette={char.appearance.silhouette}
+                          accentTone={char.appearance.accentTone}
+                          size="sm"
+                        />
+                        <div className="min-w-0">
+                          <p className="truncate font-semibold">{char.name}</p>
+                          <p className="truncate text-[11px] text-slate-500">
+                            {char.role} · {char.model.modelClass}
+                          </p>
+                        </div>
+                      </div>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          onMountCharacter(char.id);
+                          setMenuOpen(false);
+                        }}
+                        className="rounded-md px-2.5 py-1 font-semibold text-white"
+                        style={{ backgroundColor: osTheme.accent }}
+                      >
+                        Mount
+                      </button>
+                    </div>
+                  ))}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setMenuOpen(false);
+                      onNavigateTab('rigforge');
+                    }}
+                    className="w-full rounded-lg border border-slate-300 py-2 font-semibold dark:border-slate-700"
+                  >
+                    Open Full RigForge Editor
+                  </button>
+                </div>
+              )}
+
+              {menuTab === 'themes' && (
+                <div className="space-y-3.5">
+                  <div>
+                    <p className="mb-1.5 font-semibold text-slate-500">Color Mode</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(['dark', 'light'] as const).map((m) => (
+                        <button
+                          key={m}
+                          type="button"
+                          onClick={() => onToggleThemeMode(m)}
+                          className={`rounded-lg border py-1.5 font-semibold capitalize ${
+                            themeMode === m
+                              ? 'border-blue-500 bg-blue-500/15'
+                              : 'border-slate-300 dark:border-slate-700'
+                          }`}
+                        >
+                          {m} Mode
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="mb-1.5 font-semibold text-slate-500">Window Style Preset</p>
+                    <div className="grid grid-cols-2 gap-2">
+                      {(
+                        [
+                          { id: 'glass', label: 'Glassmorphism' },
+                          { id: 'retro', label: 'Retro Win98' },
+                          { id: 'flat', label: 'Flat' },
+                          { id: 'terminal', label: 'Terminal' },
+                        ] as const
+                      ).map((preset) => (
+                        <button
+                          key={preset.id}
+                          type="button"
+                          onClick={() => setOsTheme((prev) => ({ ...prev, style: preset.id }))}
+                          className={`rounded-lg border py-1.5 font-semibold ${
+                            osTheme.style === preset.id
+                              ? 'border-blue-500 bg-blue-500/15'
+                              : 'border-slate-300 dark:border-slate-700'
+                          }`}
+                        >
+                          {preset.label}
+                        </button>
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="mb-1.5 font-semibold text-slate-500">Accent Color</p>
+                    <div className="flex gap-2">
+                      {ACCENTS.map((a) => (
+                        <button
+                          key={a.hex}
+                          type="button"
+                          aria-label={`${a.label} accent`}
+                          onClick={() => setOsTheme((prev) => ({ ...prev, accent: a.hex }))}
+                          className={`h-6 w-6 rounded-md border-2 ${
+                            osTheme.accent === a.hex ? 'border-white ring-1 ring-slate-500' : 'border-transparent'
+                          }`}
+                          style={{ backgroundColor: a.hex }}
+                        />
+                      ))}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="mb-1.5 font-semibold text-slate-500">Desktop Background (Local File)</p>
+                    <div className="flex items-center gap-2">
+                      <input
+                        type="file"
+                        accept="image/*"
+                        onChange={(e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          const reader = new FileReader();
+                          reader.onload = () => setOsTheme((prev) => ({ ...prev, bgImage: String(reader.result || '') }));
+                          reader.readAsDataURL(file);
+                        }}
+                        className="min-w-0 flex-1 text-[11px]"
+                      />
+                      {osTheme.bgImage && (
+                        <button
+                          type="button"
+                          onClick={() => setOsTheme((prev) => ({ ...prev, bgImage: '' }))}
+                          className="rounded border border-slate-300 px-2 py-1 dark:border-slate-700"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  <div>
+                    <p className="mb-1 font-semibold text-slate-500">Custom CSS Stylesheet</p>
+                    <textarea
+                      rows={2}
+                      value={osTheme.customCss}
+                      onChange={(e) => setOsTheme((prev) => ({ ...prev, customCss: e.target.value }))}
+                      placeholder="[data-os-style] { /* override */ }"
+                      className="w-full rounded-lg border border-slate-300 bg-slate-950 p-2 font-mono text-[11px] text-slate-100 dark:border-slate-700"
+                    />
+                  </div>
+                </div>
+              )}
+
+              {menuTab === 'models' && (
+                <div className="space-y-2">
+                  {characters.map((char) => (
+                    <div
+                      key={char.id}
+                      className="flex items-center justify-between gap-2 rounded-lg border border-slate-200 p-2.5 dark:border-slate-800"
+                    >
+                      <div className="min-w-0">
+                        <p className="font-semibold">{char.name}</p>
+                        <p className="truncate font-mono text-[10px] text-slate-500">{char.model.modelId}</p>
+                      </div>
+                      <select
+                        value={char.model.engine}
+                        onChange={(e) =>
+                          onUpdateCharacter({
+                            ...char,
+                            model: { ...char.model, engine: e.target.value as 'local-sim' | 'llama.cpp' },
+                          })
+                        }
+                        className="rounded border border-slate-300 bg-white px-2 py-1 font-mono text-[11px] dark:border-slate-700 dark:bg-slate-950"
+                      >
+                        <option value="local-sim">local-sim</option>
+                        <option value="llama.cpp">llama.cpp</option>
+                      </select>
+                    </div>
+                  ))}
+                </div>
+              )}
+
+              {menuTab === 'servers' && (
+                <div className="space-y-3">
+                  <div className="flex flex-wrap gap-2">
+                    <button
+                      type="button"
+                      disabled={probing}
+                      onClick={() => void runServerProbe()}
+                      className="rounded-lg px-3 py-1.5 font-semibold text-white disabled:opacity-50"
+                      style={{ backgroundColor: osTheme.accent }}
+                    >
+                      {probing ? 'Checking...' : 'Check Local Servers'}
+                    </button>
+                    <button
+                      type="button"
+                      onClick={downloadLaunchScript}
+                      className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 font-semibold dark:border-slate-700"
+                    >
+                      <Download className="h-3.5 w-3.5" />
+                      Download .sh
+                    </button>
+                  </div>
+
+                  {probeRows.length > 0 && (
+                    <div className="space-y-1.5">
+                      {probeRows.map((row) => (
+                        <div
+                          key={row.label}
+                          className="flex items-center justify-between rounded-md border border-slate-200 px-2.5 py-1.5 dark:border-slate-800"
+                        >
+                          <span className="font-medium">{row.label}</span>
+                          <span className={`font-mono text-[10.5px] ${row.ok ? 'text-emerald-500' : 'text-amber-500'}`}>
+                            {row.detail}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+
+                  <div className="rounded-lg border border-slate-200 p-2.5 dark:border-slate-800">
+                    <p className="font-semibold">Standalone Zero-Dependency Folder</p>
+                    <p className="mt-0.5 text-[11px] text-slate-500 dark:text-slate-400">
+                      Runs pure HTML/CSS/JS with zero node_modules at <code className="font-mono">/desktop-os/</code>.
+                    </p>
+                    <a
+                      href="/desktop-os/index.html"
+                      className="mt-2 inline-flex items-center gap-1 font-semibold hover:underline"
+                      style={{ color: osTheme.accent }}
+                    >
+                      Launch Standalone Desktop OS
+                      <ExternalLink className="h-3 w-3" />
+                    </a>
+                  </div>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+      </div>
+
+      {/* Taskbar & System Tray */}
+      <footer className="relative z-[900] flex h-11 shrink-0 items-center gap-2 border-t border-slate-300 bg-white/90 px-2.5 backdrop-blur-md dark:border-slate-800 dark:bg-[#0B0F14]/95">
+        <button
+          type="button"
+          data-start-btn
+          aria-expanded={menuOpen}
+          onClick={() => setMenuOpen((prev) => !prev)}
+          className="inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border border-slate-300 bg-slate-100 px-3 text-xs font-semibold text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+        >
+          <LayoutGrid className="h-3.5 w-3.5" style={{ color: osTheme.accent }} />
+          Command
+        </button>
+
+        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
+          {windows.map((win) => {
+            const char = charById.get(win.characterId);
+            const b = boundsMap[win.windowId];
+            if (!char || !b) return null;
+            const active = focusedId === win.windowId && !b.minimized;
+            return (
+              <button
+                key={win.windowId}
+                type="button"
+                onClick={() => {
+                  if (b.minimized) {
+                    updateBoundFlag(win.windowId, { minimized: false });
+                  }
+                  bringToFront(win.windowId);
+                }}
+                className={`h-7 shrink-0 whitespace-nowrap rounded-md border px-2.5 text-[11px] font-medium transition-colors ${
+                  active
+                    ? 'border-blue-500 bg-slate-200 text-slate-900 dark:bg-slate-800 dark:text-white'
+                    : b.minimized
+                      ? 'border-dashed border-slate-400/50 text-slate-500 opacity-75'
+                      : 'border-slate-300 text-slate-600 dark:border-slate-800 dark:text-slate-300'
+                }`}
+              >
+                {char.name}
+              </button>
+            );
+          })}
+        </div>
+
+        {/* System Tray */}
+        <div className="flex shrink-0 items-center gap-2.5 border-l border-slate-300 pl-3 font-mono text-[11px] tabular-nums text-slate-500 dark:border-slate-800 dark:text-slate-400">
+          <span>{visibleCount}/{windows.length} Bots</span>
+          <span className="hidden sm:inline" aria-hidden="true">|</span>
+          <span className="hidden sm:inline">{totalTokens} tok</span>
+          <span className="hidden md:inline" aria-hidden="true">|</span>
+          <span className="hidden md:inline">
+            {hostMetrics ? `MEM ${hostMetrics.memoryMb}MB` : 'LOCAL'}
+          </span>
+          <span className="hidden lg:inline" aria-hidden="true">|</span>
+          <span className="hidden lg:inline">{isDispatching ? 'Running' : 'Ready'}</span>
+          <span aria-hidden="true">|</span>
+          <span>{clock}</span>
+        </div>
+      </footer>
+    </div>
+  );
+}

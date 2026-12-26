@@ -4,6 +4,7 @@ import {
   GitBranch,
   Layers,
   Menu,
+  Monitor,
   Moon,
   Plus,
   Server,
@@ -25,13 +26,14 @@ import type {
   StageEvent,
   WindowRuntime,
 } from './lib/types';
+import { DesktopOsView } from './components/DesktopOsView';
 import { StageView } from './components/StageView';
 import { RigForgeEditor } from './components/RigForgeEditor';
 import { McpConsoleView } from './components/McpConsoleView';
 import { BlueprintView } from './components/BlueprintView';
 import { AddWindowModal } from './components/AddWindowModal';
 
-type RouteView = 'stage' | 'rigforge' | 'mcp' | 'architecture';
+type RouteView = 'desktop' | 'stage' | 'rigforge' | 'mcp' | 'architecture';
 
 const STORAGE_KEYS = {
   characters: 'stage-framework-characters-v1',
@@ -61,19 +63,20 @@ function loadJson<T>(key: string, fallback: T): T {
 }
 
 const NAV_ITEMS: Array<{ id: RouteView; label: string; icon: typeof Layers }> = [
-  { id: 'stage', label: 'Stage', icon: Layers },
+  { id: 'desktop', label: 'Desktop OS', icon: Monitor },
+  { id: 'stage', label: 'Stage Grid', icon: Layers },
   { id: 'rigforge', label: 'RigForge', icon: FileCode2 },
   { id: 'mcp', label: 'MCP Backbone', icon: Server },
   { id: 'architecture', label: 'Architecture', icon: GitBranch },
 ];
 
 export default function App() {
-  const [view, setView] = useState<RouteView>('stage');
+  const [view, setView] = useState<RouteView>('desktop');
   const [mobileNavOpen, setMobileNavOpen] = useState(false);
   const [addModalOpen, setAddModalOpen] = useState(false);
 
   const [theme, setTheme] = useState<'light' | 'dark'>(() =>
-    loadJson<'light' | 'dark'>(STORAGE_KEYS.theme, 'light'),
+    loadJson<'light' | 'dark'>(STORAGE_KEYS.theme, 'dark'),
   );
 
   const [characters, setCharacters] = useState<RigForgeCharacter[]>(() => {
@@ -210,7 +213,7 @@ export default function App() {
         }),
       ),
     );
-    setView('stage');
+    setView((prev) => (prev === 'desktop' ? 'desktop' : 'stage'));
   };
 
   const handleRemoveWindow = (windowId: string) => {
@@ -522,7 +525,35 @@ export default function App() {
         </header>
 
         {/* Active View */}
-        <main className="mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6">
+        <main
+          className={
+            view === 'desktop'
+              ? 'w-full flex-1 p-0'
+              : 'mx-auto w-full max-w-[1440px] flex-1 p-4 sm:p-6'
+          }
+        >
+          {view === 'desktop' && (
+            <DesktopOsView
+              windows={windows}
+              characters={characters}
+              events={events}
+              activeBroadcast={activeBroadcast}
+              themeMode={theme}
+              services={services}
+              isDispatching={isDispatching}
+              onToggleThemeMode={setTheme}
+              onDispatchPrompt={(text, mode, target) => void handleDispatchPrompt(text, mode, target)}
+              onToggleMute={handleToggleMute}
+              onSpeak={(winId, text) => void handleSpeak(winId, text)}
+              onRemoveWindow={handleRemoveWindow}
+              onMountCharacter={handleMountCharacter}
+              onUpdateCharacter={handleSaveCharacter}
+              onRestoreDefaults={handleRestoreDefaults}
+              onClearBroadcast={() => setActiveBroadcast('')}
+              onNavigateTab={(tab) => setView(tab)}
+            />
+          )}
+
           {view === 'stage' && (
             <StageView
               windows={windows}

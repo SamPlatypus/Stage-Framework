@@ -1,0 +1,246 @@
+<!doctype html>
+<html lang="en" data-mode="dark" data-style="glass">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>FriendBot OS — Stage Command Center</title>
+    <meta
+      name="description"
+      content="Standalone, zero-cloud desktop environment for orchestrating Director and FriendBot windows over a local MCP JSON-RPC 2.0 router."
+    />
+    <link rel="stylesheet" href="./styles.css" />
+    <style id="user-custom-theme"></style>
+  </head>
+  <body>
+    <div id="os-root" class="os-root">
+      <!-- Customizable Desktop Surface -->
+      <main id="desktop-surface" class="desktop-surface" aria-label="FriendBot OS Desktop">
+        <div id="desktop-grid-overlay" class="desktop-grid-overlay" hidden></div>
+        <div id="desktop-watermark" class="desktop-watermark" aria-hidden="true">
+          <div class="shortcut-col">
+            <button type="button" class="desktop-shortcut" data-action="open-menu">
+              <span class="shortcut-glyph">⌘</span>
+              <span class="shortcut-label">Command</span>
+            </button>
+            <button type="button" class="desktop-shortcut" data-action="tile-windows">
+              <span class="shortcut-glyph">⊞</span>
+              <span class="shortcut-label">Tile All</span>
+            </button>
+            <button type="button" class="desktop-shortcut" data-action="open-add">
+              <span class="shortcut-glyph">＋</span>
+              <span class="shortcut-label">Add Bot</span>
+            </button>
+            <button type="button" class="desktop-shortcut" data-action="open-themes">
+              <span class="shortcut-glyph">◐</span>
+              <span class="shortcut-label">Themes</span>
+            </button>
+            <button type="button" class="desktop-shortcut" data-action="probe-mcp">
+              <span class="shortcut-glyph">⇄</span>
+              <span class="shortcut-label">MCP Sync</span>
+            </button>
+          </div>
+        </div>
+
+        <!-- Draggable / Resizable Windows Layer -->
+        <div id="windows-layer" class="windows-layer"></div>
+
+        <!-- Active Broadcast Banner (floating read-only cue) -->
+        <div id="broadcast-banner" class="broadcast-banner" hidden>
+          <div class="broadcast-copy">
+            <strong>Director Broadcast:</strong>
+            <span id="broadcast-text"></span>
+          </div>
+          <button type="button" id="broadcast-clear-btn" class="mini-btn">Clear</button>
+        </div>
+      </main>
+
+      <!-- Command Center (System Start Menu) -->
+      <section
+        id="command-menu"
+        class="command-menu"
+        role="dialog"
+        aria-label="Command Center"
+        hidden
+      >
+        <div class="command-header">
+          <div>
+            <h2>Command Center</h2>
+            <p class="muted">FriendBot Stage Framework · Zero-Cloud</p>
+          </div>
+          <button type="button" id="command-close-btn" class="icon-btn" aria-label="Close Command Center">✕</button>
+        </div>
+
+        <nav class="command-tabs" role="tablist" aria-label="Command Center sections">
+          <button type="button" role="tab" class="tab-btn active" data-menu-tab="stage">Stage</button>
+          <button type="button" role="tab" class="tab-btn" data-menu-tab="add">Add Bot</button>
+          <button type="button" role="tab" class="tab-btn" data-menu-tab="themes">Theme</button>
+          <button type="button" role="tab" class="tab-btn" data-menu-tab="models">Models</button>
+          <button type="button" role="tab" class="tab-btn" data-menu-tab="servers">Servers</button>
+        </nav>
+
+        <div class="command-body">
+          <!-- Stage Manager Tab -->
+          <div class="tab-panel active" data-menu-panel="stage">
+            <label class="field-label" for="stage-broadcast-input">Broadcast cue to all active windows</label>
+            <textarea
+              id="stage-broadcast-input"
+              class="field-input"
+              rows="2"
+              placeholder="Give every FriendBot a unified directive..."
+            ></textarea>
+            <div class="row gap-2">
+              <button type="button" id="send-broadcast-btn" class="primary-btn">Broadcast to Stage</button>
+              <button type="button" id="tile-windows-btn" class="secondary-btn">Tile Windows</button>
+            </div>
+
+            <div class="divider"></div>
+
+            <label class="field-label" for="director-swap-select">Director Model Authority</label>
+            <div class="row gap-2">
+              <select id="director-swap-select" class="field-input"></select>
+              <button type="button" id="swap-director-btn" class="secondary-btn">Set Director</button>
+            </div>
+
+            <div class="divider"></div>
+
+            <div class="row between center">
+              <label class="toggle-row">
+                <input type="checkbox" id="snap-grid-toggle" />
+                <span>Snap windows to 24px grid</span>
+              </label>
+              <button type="button" id="reset-stage-btn" class="danger-btn">Reset Stage</button>
+            </div>
+          </div>
+
+          <!-- Add FriendBot Tab -->
+          <div class="tab-panel" data-menu-panel="add">
+            <p class="muted small">Mount a preloaded .rigforge character or import one from disk.</p>
+            <div id="rigforge-list" class="rigforge-list"></div>
+            <div class="divider"></div>
+            <label class="field-label" for="rigforge-file-input">Import .rigforge JSON file</label>
+            <input type="file" id="rigforge-file-input" accept=".json,.rigforge,application/json" class="field-file" />
+            <p id="rigforge-import-status" class="status-note" hidden></p>
+          </div>
+
+          <!-- Theme Engine Tab -->
+          <div class="tab-panel" data-menu-panel="themes">
+            <div class="field-group">
+              <span class="field-label">Color Mode</span>
+              <div class="seg-row">
+                <button type="button" class="seg-btn" data-mode-pick="dark">Dark (Default)</button>
+                <button type="button" class="seg-btn" data-mode-pick="light">Light</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Window Style Preset</span>
+              <div class="seg-grid">
+                <button type="button" class="seg-btn" data-style-pick="glass">Glassmorphism</button>
+                <button type="button" class="seg-btn" data-style-pick="retro">Retro Win98</button>
+                <button type="button" class="seg-btn" data-style-pick="flat">Flat</button>
+                <button type="button" class="seg-btn" data-style-pick="terminal">Terminal</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <span class="field-label">Accent Color</span>
+              <div class="swatch-row" id="accent-swatches">
+                <button type="button" class="swatch" data-accent-pick="#3b82f6" style="background:#3b82f6" aria-label="Cobalt accent"></button>
+                <button type="button" class="swatch" data-accent-pick="#10b981" style="background:#10b981" aria-label="Emerald accent"></button>
+                <button type="button" class="swatch" data-accent-pick="#f59e0b" style="background:#f59e0b" aria-label="Amber accent"></button>
+                <button type="button" class="swatch" data-accent-pick="#06b6d4" style="background:#06b6d4" aria-label="Cyan accent"></button>
+                <button type="button" class="swatch" data-accent-pick="#ec4899" style="background:#ec4899" aria-label="Magenta accent"></button>
+                <button type="button" class="swatch" data-accent-pick="#64748b" style="background:#64748b" aria-label="Slate accent"></button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="bg-image-input">Desktop Background (local image)</label>
+              <div class="row gap-2">
+                <input type="file" id="bg-image-input" accept="image/*" class="field-file" />
+                <button type="button" id="bg-clear-btn" class="secondary-btn">Clear</button>
+              </div>
+            </div>
+
+            <div class="field-group">
+              <label class="field-label" for="custom-css-input">Custom CSS Theme Stylesheet</label>
+              <div class="row gap-2">
+                <input type="file" id="custom-css-file" accept=".css,text/css" class="field-file" />
+                <button type="button" id="custom-css-clear" class="secondary-btn">Reset CSS</button>
+              </div>
+              <textarea
+                id="custom-css-input"
+                class="field-input mono"
+                rows="3"
+                placeholder=":root { --accent: #38bdf8; }"
+              ></textarea>
+              <button type="button" id="custom-css-apply" class="secondary-btn">Apply Custom CSS</button>
+            </div>
+          </div>
+
+          <!-- Model Selector Tab -->
+          <div class="tab-panel" data-menu-panel="models">
+            <label class="field-label" for="mcp-endpoint-input">MCP Router Endpoint (JSON-RPC 2.0)</label>
+            <input
+              type="url"
+              id="mcp-endpoint-input"
+              class="field-input mono"
+              value="/api/mcp"
+            />
+            <p class="muted small">Assign local llama.cpp endpoints per mounted window:</p>
+            <div id="models-matrix" class="models-matrix"></div>
+          </div>
+
+          <!-- Launch Script & Local Servers Tab -->
+          <div class="tab-panel" data-menu-panel="servers">
+            <p class="muted small">
+              Probe local MCP, llama.cpp, Kokoro TTS, and Whisper.cpp servers or export the generated launcher script.
+            </p>
+            <div class="row gap-2">
+              <button type="button" id="probe-servers-btn" class="primary-btn">Check Local Servers</button>
+              <button type="button" id="download-launch-btn" class="secondary-btn">Download .sh Script</button>
+            </div>
+            <div id="server-status-list" class="server-status-list"></div>
+            <div class="divider"></div>
+            <label class="field-label" for="launch-script-preview">Generated launch-stage-local.sh</label>
+            <textarea id="launch-script-preview" class="field-input mono" rows="7" readonly></textarea>
+          </div>
+        </div>
+      </section>
+
+      <!-- Taskbar & System Tray -->
+      <footer class="taskbar" aria-label="Taskbar and System Tray">
+        <button
+          type="button"
+          id="start-btn"
+          class="start-btn"
+          aria-expanded="false"
+          aria-controls="command-menu"
+        >
+          <span class="start-mark" aria-hidden="true">⊞</span>
+          <span>Command</span>
+        </button>
+
+        <div id="taskbar-windows" class="taskbar-windows" role="group" aria-label="Open windows"></div>
+
+        <div class="system-tray" aria-label="System Tray">
+          <span class="tray-item" id="tray-bots" title="Active FriendBot windows">Bots: 0</span>
+          <span class="tray-sep" aria-hidden="true">|</span>
+          <span class="tray-item mono" id="tray-tokens" title="Estimated session tokens">0 tok</span>
+          <span class="tray-sep" aria-hidden="true">|</span>
+          <span class="tray-item mono" id="tray-cpu" title="Host memory / CPU status">CPU —</span>
+          <span class="tray-sep" aria-hidden="true">|</span>
+          <span class="tray-item" id="tray-status" title="Stage status">Ready</span>
+          <span class="tray-sep" aria-hidden="true">|</span>
+          <span class="tray-item mono" id="tray-clock">--:--</span>
+        </div>
+      </footer>
+    </div>
+
+    <script src="./characters.js"></script>
+    <script src="./mcp-client.js"></script>
+    <script src="./theme-engine.js"></script>
+    <script src="./window-manager.js"></script>
+    <script src="./app.js"></script>
+  </body>
+</html>
