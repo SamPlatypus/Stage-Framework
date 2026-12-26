@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react';
+import { useEffect, useRef, useState } from 'react';
 import {
   FileCode2,
   GitBranch,
@@ -19,7 +19,8 @@ import {
   createStageEvent,
   runWindowTurn,
 } from './lib/stageEngine';
-import { speakWithVoiceProfile, stopAllSpeech } from './lib/audioBridge';
+import { speakWithVoiceProfile, stopAgentSpeech, stopAllSpeech } from './lib/audioBridge';
+import { getTimelineDurationMs, textToVisemeTimeline } from './lib/visemeEngine';
 import type {
   LocalServicesConfig,
   RigForgeCharacter,
@@ -109,6 +110,16 @@ export default function App() {
   );
 
   const [isDispatching, setIsDispatching] = useState(false);
+  const speakingTimersRef = useRef<Map<string, number>>(new Map());
+
+  useEffect(() => {
+    const timers = speakingTimersRef.current;
+    return () => {
+      timers.forEach((id) => window.clearTimeout(id));
+      timers.clear();
+      stopAllSpeech();
+    };
+  }, []);
 
   // Sync theme class on <html>
   useEffect(() => {
@@ -226,9 +237,26 @@ export default function App() {
     );
   };
 
+  const clearSpeakingTimer = (windowId: string) => {
+    const existing = speakingTimersRef.current.get(windowId);
+    if (existing !== undefined) {
+      window.clearTimeout(existing);
+      speakingTimersRef.current.delete(windowId);
+    }
+  };
+
   const handleToggleMute = (windowId: string) => {
     setWindows((prev) =>
-      prev.map((w) => (w.windowId === windowId ? { ...w, muted: !w.muted } : w)),
+      prev.map((w) => {
+        if (w.windowId !== windowId) return w;
+        const nextMuted = !w.muted;
+        if (nextMuted) {
+          clearSpeakingTimer(windowId);
+          stopAgentSpeech(windowId);
+          return { ...w, muted: true, speaking: false };
+        }
+        return { ...w, muted: false };
+      }),
     );
   };
 
@@ -251,18 +279,64 @@ export default function App() {
     );
   };
 
-  const handleSpeak = async (windowId: string, text: string) => {
+  const handleSpeak = async (windowId: string, text: string, allowSimultaneous = false) => {
     const win = windows.find((w) => w.windowId === windowId);
     const char = win ? characters.find((c) => c.id === win.characterId) : null;
     if (!win || !char || win.muted) return;
 
-    setWindows((prev) =>
-      prev.map((w) => ({ ...w, speaking: w.windowId === windowId })),
-    );
-    await speakWithVoiceProfile(text, char.voice, services.kokoroEndpoint);
-    setWindows((prev) =>
-      prev.map((w) => (w.windowId === windowId ? { ...w, speaking: false } : w)),
-    );
+    const line = text.trim() || `${char.name} is ready on stage.`;
+    const timeline = textToVisemeTimeline(line, char.voice.speed, char.appearance.skeleton?.visemeMap);
+    const fallbackMs = Math.min(6500, Math.max(2200, getTimelineDurationMs(timeline)));
+
+    if (!allowSimultaneous) {
+      speakingTimersRef.current.forEach((timerId) => window.clearTimeout(timerId));
+      speakingTimersRef.current.clear();
+      setWindows((prev) =>
+        prev.map((w) => ({ ...w, speaking: w.windowId === windowId })),
+      );
+    } else {
+      clearSpeakingTimer(windowId);
+      setWindows((prev) =>
+        prev.map((w) => (w.windowId === windowId ? { ...w, speaking: true } : w)),
+      );
+    }
+
+    const startedAt = performance.now();
+    const res = await speakWithVoiceProfile(line, char.voice, services.kokoroEndpoint, {
+      agentKey: windowId,
+      allowSimultaneous,
+    });
+    const elapsed = performance.now() - startedAt;
+
+    if (res.used === 'kokoro' || (res.used === 'browser-fallback' && elapsed >= 1200)) {
+      setWindows((prev) =>
+        prev.map((w) => (w.windowId === windowId ? { ...w, speaking: false } : w)),
+      );
+      return;
+    }
+
+    // Keep viseme lip-sync animated when headless / browser TTS returns silently or fails
+    const remainingMs = Math.max(1800, fallbackMs - (res.used === 'none' ? 0 : elapsed));
+    const timerId = window.setTimeout(() => {
+      speakingTimersRef.current.delete(windowId);
+      setWindows((prev) =>
+        prev.map((w) => (w.windowId === windowId ? { ...w, speaking: false } : w)),
+      );
+    }, remainingMs);
+    speakingTimersRef.current.set(windowId, timerId);
+  };
+
+  const handleSpeakAll = () => {
+    windows.forEach((win) => {
+      if (win.muted) return;
+      const char = characters.find((c) => c.id === win.characterId);
+      if (!char) return;
+      const latest = [...events]
+        .reverse()
+        .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
+      const line = latest?.text || char.appearance.idleMood || `${char.name} standing by.`;
+      void handleSpeak(win.windowId, line, true);
+    });
   };
 
   const handleDispatchPrompt = async (
@@ -544,7 +618,10 @@ export default function App() {
               onToggleThemeMode={setTheme}
               onDispatchPrompt={(text, mode, target) => void handleDispatchPrompt(text, mode, target)}
               onToggleMute={handleToggleMute}
-              onSpeak={(winId, text) => void handleSpeak(winId, text)}
+              onSpeak={(winId, text, allowSimultaneous) =>
+                void handleSpeak(winId, text, allowSimultaneous)
+              }
+              onSpeakAll={handleSpeakAll}
               onRemoveWindow={handleRemoveWindow}
               onMountCharacter={handleMountCharacter}
               onUpdateCharacter={handleSaveCharacter}

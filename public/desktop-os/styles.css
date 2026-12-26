@@ -921,3 +921,287 @@ body {
     display: none;
   }
 }
+
+/* Stage View Mode (Full-Viewport Avatar Gallery) */
+@keyframes stage-fade-in {
+  from { opacity: 0; transform: scale(0.985); }
+  to { opacity: 1; transform: scale(1); }
+}
+
+@keyframes idle-breathing {
+  0%, 100% { transform: scale(1) translateY(0); }
+  50% { transform: scale(1.022) translateY(-2px); }
+}
+
+@keyframes idle-head-tilt {
+  0%, 100% { transform: rotate(0deg) translateY(0); }
+  35% { transform: rotate(-1.6deg) translateY(-1px); }
+  70% { transform: rotate(1.4deg) translateY(-2px); }
+}
+
+@keyframes idle-ear-twitch {
+  0%, 72%, 100% { transform: rotate(0deg); }
+  78% { transform: rotate(-8deg); }
+  84% { transform: rotate(5deg); }
+  90% { transform: rotate(-2deg); }
+}
+
+@keyframes idle-tail-flick {
+  0%, 60%, 100% { transform: rotate(0deg) translateX(0); }
+  68% { transform: rotate(12deg) translateX(2px); }
+  78% { transform: rotate(-9deg) translateX(-2px); }
+  88% { transform: rotate(4deg) translateX(0); }
+}
+
+.stage-overlay {
+  position: absolute;
+  inset: 0;
+  z-index: 700;
+  overflow: hidden;
+  animation: stage-fade-in 240ms cubic-bezier(0.16, 1, 0.3, 1) both;
+}
+
+.stage-overlay[data-stage-bg="dim-studio"] {
+  background-color: #0b0e13;
+  background-image:
+    radial-gradient(ellipse 68% 54% at 50% -6%, rgba(226, 232, 240, 0.22), rgba(148, 163, 184, 0.06) 45%, transparent 72%),
+    linear-gradient(180deg, #11161f 0%, #090c11 100%);
+}
+
+.stage-overlay[data-stage-bg="neon-void"] {
+  background-color: #05070d;
+  background-image:
+    radial-gradient(circle at 50% 0%, rgba(56, 189, 248, 0.16), transparent 45%),
+    radial-gradient(circle at 50% 100%, rgba(16, 185, 129, 0.11), transparent 42%),
+    linear-gradient(to right, rgba(56, 189, 248, 0.08) 1px, transparent 1px),
+    linear-gradient(to bottom, rgba(56, 189, 248, 0.08) 1px, transparent 1px);
+  background-size: 100% 100%, 100% 100%, 40px 40px, 40px 40px;
+}
+
+.stage-overlay[data-stage-bg="pure-black"] {
+  background: #000000;
+}
+
+.stage-overlay[data-stage-bg="custom"] {
+  background-color: #05070d;
+  background-size: cover;
+  background-position: center;
+}
+
+.stage-tiles-layer {
+  position: relative;
+  width: 100%;
+  height: 100%;
+}
+
+.stage-tile {
+  position: absolute;
+  display: flex;
+  flex-direction: column;
+  border-radius: 16px;
+  border: 1px solid rgba(96, 165, 250, 0.45);
+  background-color: #0e131b;
+  color: #f1f5f9;
+  overflow: hidden;
+  box-shadow: 0 12px 36px rgba(0, 0, 0, 0.5);
+  transition: box-shadow 180ms ease, border-color 180ms ease;
+  pointer-events: auto;
+}
+
+.stage-tile-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  height: 30px;
+  padding: 6px 12px 0;
+  font-size: 10.5px;
+  font-family: var(--font-mono);
+  color: rgba(226, 232, 240, 0.8);
+  cursor: move;
+  user-select: none;
+  touch-action: none;
+}
+
+.stage-tile-body {
+  position: relative;
+  flex: 1;
+  min-height: 0;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 8px 12px 12px;
+  overflow: hidden;
+}
+
+.stage-avatar-rig {
+  position: relative;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.stage-avatar-rig.idle-breathing { animation: idle-breathing 4.2s ease-in-out infinite; }
+.stage-avatar-rig.idle-head-tilt { animation: idle-head-tilt 5.6s ease-in-out infinite; }
+
+.stage-ears {
+  position: absolute;
+  top: -16px;
+  left: 50%;
+  transform: translateX(-50%);
+  display: flex;
+  gap: 42px;
+  align-items: flex-end;
+  pointer-events: none;
+}
+.stage-ears.idle-ear-twitch {
+  animation: idle-ear-twitch 3.8s ease-in-out infinite;
+  transform-origin: center bottom;
+}
+
+.stage-tail {
+  position: absolute;
+  right: -38px;
+  bottom: 12px;
+  width: 52px;
+  height: 36px;
+  pointer-events: none;
+}
+.stage-tail.idle-tail-flick {
+  animation: idle-tail-flick 4.4s ease-in-out infinite;
+  transform-origin: left center;
+}
+
+.stage-portrait-ring {
+  position: relative;
+  width: clamp(92px, 42vh, 148px);
+  height: clamp(92px, 42vh, 148px);
+  max-height: 150px;
+  max-width: 150px;
+  border-radius: 999px;
+  border: 2px solid var(--tile-accent, #60a5fa);
+  overflow: hidden;
+  background: #0f172a;
+}
+
+.stage-portrait-ring img {
+  width: 100%;
+  height: 100%;
+  object-fit: cover;
+  object-position: top;
+  display: block;
+}
+
+.stage-viseme-pill {
+  position: absolute;
+  bottom: -11px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: 54px;
+  height: 22px;
+  border-radius: 999px;
+  border: 1px solid rgba(148, 163, 184, 0.5);
+  background: rgba(2, 6, 23, 0.88);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.stage-tile-footer {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 9px 12px;
+  background: rgba(2, 6, 23, 0.68);
+  backdrop-filter: blur(8px);
+}
+
+.stage-tile-name {
+  font-size: 13.5px;
+  font-weight: 600;
+  color: #ffffff;
+  margin: 0;
+}
+
+.stage-tile-sub {
+  font-size: 10.5px;
+  color: #94a3b8;
+  margin: 1px 0 0;
+}
+
+.stage-tile-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.stage-mode-btn {
+  display: inline-flex;
+  align-items: center;
+  height: 30px;
+  padding: 0 11px;
+  border-radius: 6px;
+  border: 1px solid rgba(59, 130, 246, 0.6);
+  background: #2563eb;
+  color: #ffffff;
+  font-size: 11.5px;
+  font-weight: 600;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+}
+
+.stage-mode-btn:hover {
+  background: #3b82f6;
+}
+
+.stage-mode-controls {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-shrink: 0;
+}
+
+.stage-bg-select {
+  height: 30px;
+  padding: 0 8px;
+  border-radius: 6px;
+  border: 1px solid var(--border-strong);
+  background: var(--surface-elevated);
+  color: var(--text);
+  font-size: 11.5px;
+}
+
+@media (max-width: 768px) {
+  .stage-overlay {
+    overflow-y: auto;
+  }
+  .stage-tiles-layer {
+    display: flex;
+    flex-direction: column;
+    gap: 12px;
+    padding: 12px 12px 60px;
+    height: auto;
+  }
+  .stage-tile {
+    position: relative !important;
+    top: auto !important;
+    left: auto !important;
+    width: 100% !important;
+    height: 290px !important;
+  }
+  .stage-mode-controls #stage-speak-all-btn {
+    display: none;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .stage-overlay,
+  .stage-avatar-rig.idle-breathing,
+  .stage-avatar-rig.idle-head-tilt,
+  .stage-ears.idle-ear-twitch,
+  .stage-tail.idle-tail-flick {
+    animation: none !important;
+  }
+}

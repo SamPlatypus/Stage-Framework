@@ -1,3 +1,4 @@
+import { DEFAULT_VISEME_MAP } from './visemeEngine';
 import type { RigForgeCharacter } from './types';
 
 export const DEFAULT_CHARACTERS: RigForgeCharacter[] = [
@@ -44,6 +45,18 @@ export const DEFAULT_CHARACTERS: RigForgeCharacter[] = [
       accentTone: 'slate',
       silhouette: 'portrait',
       idleMood: 'Holding the run-of-show',
+      habitat: {
+        label: 'Control Booth',
+        accentHex: '#60a5fa',
+        backgroundCss:
+          'radial-gradient(circle at 50% 25%, rgba(96,165,250,0.22), transparent 58%), linear-gradient(165deg, #161c26 0%, #0d121a 100%)',
+      },
+      idleAnimation: 'breathing',
+      skeleton: {
+        earStyle: 'none',
+        tailStyle: 'none',
+        visemeMap: DEFAULT_VISEME_MAP,
+      },
     },
     stateMachine: {
       initialState: 'cueing',
@@ -150,6 +163,18 @@ export const DEFAULT_CHARACTERS: RigForgeCharacter[] = [
       accentTone: 'sage',
       silhouette: 'automaton',
       idleMood: 'Indexing field specimens',
+      habitat: {
+        label: 'Glasshouse Archive',
+        accentHex: '#34d399',
+        backgroundCss:
+          'radial-gradient(circle at 32% 18%, rgba(52,211,153,0.24), transparent 55%), linear-gradient(170deg, #12211b 0%, #0a120f 100%)',
+      },
+      idleAnimation: 'head-tilt',
+      skeleton: {
+        earStyle: 'bot-fin',
+        tailStyle: 'cable',
+        visemeMap: DEFAULT_VISEME_MAP,
+      },
     },
     stateMachine: {
       initialState: 'indexing',
@@ -249,6 +274,18 @@ export const DEFAULT_CHARACTERS: RigForgeCharacter[] = [
       accentTone: 'cobalt',
       silhouette: 'engineer',
       idleMood: 'Monitoring local MCP ports',
+      habitat: {
+        label: 'Acoustic Bench',
+        accentHex: '#38bdf8',
+        backgroundCss:
+          'radial-gradient(circle at 70% 24%, rgba(56,189,248,0.22), transparent 56%), repeating-linear-gradient(90deg, rgba(148,163,184,0.04) 0 1px, transparent 1px 28px), linear-gradient(160deg, #121c28 0%, #0b1118 100%)',
+      },
+      idleAnimation: 'tail-flick',
+      skeleton: {
+        earStyle: 'none',
+        tailStyle: 'cable',
+        visemeMap: DEFAULT_VISEME_MAP,
+      },
     },
     stateMachine: {
       initialState: 'ready',
@@ -355,6 +392,18 @@ export const DEFAULT_CHARACTERS: RigForgeCharacter[] = [
       accentTone: 'amber',
       silhouette: 'scout',
       idleMood: 'Scanning for shortcuts',
+      habitat: {
+        label: 'Harbor Signal Loft',
+        accentHex: '#fbbf24',
+        backgroundCss:
+          'radial-gradient(circle at 50% 22%, rgba(251,191,36,0.24), transparent 54%), linear-gradient(165deg, #211a10 0%, #110e0a 100%)',
+      },
+      idleAnimation: 'ear-twitch',
+      skeleton: {
+        earStyle: 'antenna',
+        tailStyle: 'pointer',
+        visemeMap: DEFAULT_VISEME_MAP,
+      },
     },
     stateMachine: {
       initialState: 'scouting',

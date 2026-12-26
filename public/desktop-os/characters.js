@@ -25,6 +25,15 @@ window.RIGFORGE_DEFAULTS = [
       accentColor: '#60a5fa',
       fontFamily: '"Segoe UI", system-ui, sans-serif',
       idleMood: 'Holding the run-of-show',
+      idleAnimation: 'breathing',
+      earStyle: 'none',
+      tailStyle: 'none',
+      habitat: {
+        label: 'Control Booth',
+        accentHex: '#60a5fa',
+        backgroundCss:
+          'radial-gradient(circle at 22% 18%, rgba(96,165,250,0.24), transparent 52%), radial-gradient(circle at 82% 84%, rgba(30,64,175,0.22), transparent 55%), linear-gradient(160deg, #0c1424 0%, #090d14 100%)',
+      },
     },
     stateMachine: {
       initialState: 'cueing',
@@ -72,6 +81,15 @@ window.RIGFORGE_DEFAULTS = [
       accentColor: '#34d399',
       fontFamily: 'Georgia, "Times New Roman", serif',
       idleMood: 'Indexing field specimens',
+      idleAnimation: 'head-tilt',
+      earStyle: 'bot-fin',
+      tailStyle: 'cable',
+      habitat: {
+        label: 'Glasshouse Archive',
+        accentHex: '#34d399',
+        backgroundCss:
+          'radial-gradient(circle at 75% 18%, rgba(52,211,153,0.22), transparent 50%), radial-gradient(circle at 18% 82%, rgba(6,95,70,0.28), transparent 56%), linear-gradient(155deg, #0a1714 0%, #070e0c 100%)',
+      },
     },
     stateMachine: {
       initialState: 'indexing',
@@ -119,6 +137,15 @@ window.RIGFORGE_DEFAULTS = [
       accentColor: '#38bdf8',
       fontFamily: 'ui-monospace, Menlo, Consolas, monospace',
       idleMood: 'Monitoring local MCP ports',
+      idleAnimation: 'tail-flick',
+      earStyle: 'none',
+      tailStyle: 'cable',
+      habitat: {
+        label: 'Acoustic Bench',
+        accentHex: '#38bdf8',
+        backgroundCss:
+          'radial-gradient(circle at 50% 15%, rgba(56,189,248,0.24), transparent 50%), linear-gradient(to right, rgba(56,189,248,0.06) 1px, transparent 1px), linear-gradient(to bottom, rgba(56,189,248,0.06) 1px, transparent 1px), linear-gradient(160deg, #08131d 0%, #060b12 100%)',
+      },
     },
     stateMachine: {
       initialState: 'ready',
@@ -166,6 +193,15 @@ window.RIGFORGE_DEFAULTS = [
       accentColor: '#fbbf24',
       fontFamily: '"Trebuchet MS", system-ui, sans-serif',
       idleMood: 'Scanning for shortcuts',
+      idleAnimation: 'ear-twitch',
+      earStyle: 'antenna',
+      tailStyle: 'pointer',
+      habitat: {
+        label: 'Harbor Signal Loft',
+        accentHex: '#fbbf24',
+        backgroundCss:
+          'radial-gradient(circle at 26% 18%, rgba(251,191,36,0.25), transparent 50%), radial-gradient(circle at 80% 80%, rgba(180,83,9,0.22), transparent 55%), linear-gradient(160deg, #1b1408 0%, #0c0a06 100%)',
+      },
     },
     stateMachine: {
       initialState: 'scouting',

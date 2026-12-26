@@ -1,0 +1,273 @@
+import { useEffect, useMemo, useState, type PointerEvent as ReactPointerEvent } from 'react';
+import { Volume2, VolumeX, MessageSquare } from 'lucide-react';
+import {
+  DEFAULT_VISEME_MAP,
+  getActiveVisemeAt,
+  getTimelineDurationMs,
+  textToVisemeTimeline,
+} from '../lib/visemeEngine';
+import type { RigForgeCharacter, WindowRuntime } from '../lib/types';
+
+interface StageAvatarTileProps {
+  runtime: WindowRuntime;
+  character: RigForgeCharacter;
+  latestSpeechText: string;
+  bounds: { x: number; y: number; w: number; h: number; z: number };
+  isFocused: boolean;
+  onFocus: () => void;
+  onStartDrag: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  onStartResize: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  onToggleMute: () => void;
+  onSpeakSample: () => void;
+}
+
+export function StageAvatarTile({
+  runtime,
+  character,
+  latestSpeechText,
+  bounds,
+  isFocused,
+  onFocus,
+  onStartDrag,
+  onStartResize,
+  onToggleMute,
+  onSpeakSample,
+}: StageAvatarTileProps) {
+  const [imgFailed, setImgFailed] = useState(false);
+  const [elapsedMs, setElapsedMs] = useState(0);
+
+  const habitat = character.appearance.habitat ?? {
+    label: 'Neutral Stage',
+    accentHex: '#60a5fa',
+    backgroundCss: 'radial-gradient(circle at 50% 25%, rgba(96,165,250,0.18), transparent 60%), #11161d',
+  };
+
+  const idleKind = character.appearance.idleAnimation ?? 'breathing';
+  const skeleton = character.appearance.skeleton ?? {
+    earStyle: 'none',
+    tailStyle: 'none',
+    visemeMap: DEFAULT_VISEME_MAP,
+  };
+
+  const timeline = useMemo(
+    () =>
+      textToVisemeTimeline(
+        latestSpeechText || `${character.name} is ready on stage.`,
+        character.voice.speed,
+        skeleton.visemeMap,
+      ),
+    [latestSpeechText, character.name, character.voice.speed, skeleton.visemeMap],
+  );
+
+  // Run viseme lip-sync timer only while this agent is actively speaking
+  useEffect(() => {
+    if (!runtime.speaking || runtime.muted) {
+      setElapsedMs(0);
+      return;
+    }
+    const startedAt = performance.now();
+    const duration = Math.max(800, getTimelineDurationMs(timeline));
+    const timer = window.setInterval(() => {
+      const next = (performance.now() - startedAt) % duration;
+      setElapsedMs(next);
+    }, 55);
+    return () => window.clearInterval(timer);
+  }, [runtime.speaking, runtime.muted, timeline]);
+
+  const activeViseme =
+    runtime.speaking && !runtime.muted
+      ? getActiveVisemeAt(timeline, elapsedMs)
+      : { code: 'REST' as const, ...DEFAULT_VISEME_MAP.REST, startMs: 0, endMs: 120 };
+
+  const bodyIdleClass =
+    idleKind === 'head-tilt'
+      ? 'anim-idle-head-tilt'
+      : 'anim-idle-breathing';
+
+  const earIdleClass =
+    skeleton.earStyle !== 'none' && idleKind === 'ear-twitch' ? 'anim-idle-ear-twitch' : '';
+
+  const tailIdleClass =
+    skeleton.tailStyle !== 'none' && idleKind === 'tail-flick' ? 'anim-idle-tail-flick' : '';
+
+  return (
+    <section
+      data-testid={`stage-tile-${character.id}`}
+      data-speaking={runtime.speaking && !runtime.muted ? 'true' : 'false'}
+      data-viseme={activeViseme.code}
+      aria-label={`${character.name} stage tile`}
+      onPointerDown={onFocus}
+      className="group flex flex-col overflow-hidden rounded-2xl border bg-[#0E131B] text-slate-100 transition-shadow duration-200 max-md:!static max-md:!h-[300px] max-md:!w-full md:absolute"
+      style={{
+        left: `${bounds.x}px`,
+        top: `${bounds.y}px`,
+        width: `${bounds.w}px`,
+        height: `${bounds.h}px`,
+        zIndex: bounds.z,
+        background: habitat.backgroundCss,
+        borderColor: runtime.speaking && !runtime.muted
+          ? habitat.accentHex
+          : isFocused
+            ? `${habitat.accentHex}CC`
+            : `${habitat.accentHex}66`,
+        boxShadow:
+          runtime.speaking && !runtime.muted
+            ? `0 0 0 1px ${habitat.accentHex}, 0 0 28px ${habitat.accentHex}55`
+            : `0 10px 34px rgba(0,0,0,0.45), 0 0 18px ${habitat.accentHex}20`,
+      }}
+    >
+      {/* Draggable Invisible/Subtle Header */}
+      <div
+        onPointerDown={onStartDrag}
+        className="flex h-8 shrink-0 cursor-move select-none items-center justify-between gap-2 px-3 pt-1.5 text-[11px] text-slate-300/90"
+      >
+        <span className="truncate font-mono text-[10px] tracking-wide text-slate-300/80">
+          {habitat.label}
+        </span>
+        <span className="font-mono text-[10px] text-slate-400">
+          {runtime.speaking && !runtime.muted ? `Speaking · ${activeViseme.code}` : idleKind}
+        </span>
+      </div>
+
+      {/* Central Avatar Render + Skeleton + Viseme Lip-Sync */}
+      <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-4">
+        <div className={`relative flex items-center justify-center ${bodyIdleClass}`}>
+          {/* Optional Tail / Cable Skeleton Accessory */}
+          {skeleton.tailStyle !== 'none' && (
+            <svg
+              aria-hidden="true"
+              viewBox="0 0 64 40"
+              className={`pointer-events-none absolute -right-11 bottom-2 h-9 w-12 opacity-90 ${tailIdleClass}`}
+            >
+              {skeleton.tailStyle === 'cable' ? (
+                <path
+                  d="M2 24 C20 6, 38 36, 58 14"
+                  fill="none"
+                  stroke={habitat.accentHex}
+                  strokeWidth="2.5"
+                  strokeLinecap="round"
+                />
+              ) : (
+                <path
+                  d="M2 20 Q28 4 56 18 Q36 28 2 20 Z"
+                  fill={`${habitat.accentHex}88`}
+                  stroke={habitat.accentHex}
+                  strokeWidth="1.5"
+                />
+              )}
+            </svg>
+          )}
+
+          {/* Optional Antenna / Ear Fin Skeleton Accessory */}
+          {skeleton.earStyle !== 'none' && (
+            <div className={`pointer-events-none absolute -top-4 left-1/2 flex -translate-x-1/2 items-end gap-10 ${earIdleClass}`}>
+              {skeleton.earStyle === 'antenna' ? (
+                <>
+                  <span className="block h-4 w-0.5 rounded-full" style={{ backgroundColor: habitat.accentHex }} />
+                  <span className="block h-5 w-0.5 rounded-full" style={{ backgroundColor: habitat.accentHex }} />
+                </>
+              ) : (
+                <>
+                  <span className="block h-3.5 w-3 rounded-t-full border border-b-0" style={{ borderColor: habitat.accentHex, backgroundColor: `${habitat.accentHex}33` }} />
+                  <span className="block h-3.5 w-3 rounded-t-full border border-b-0" style={{ borderColor: habitat.accentHex, backgroundColor: `${habitat.accentHex}33` }} />
+                </>
+              )}
+            </div>
+          )}
+
+          {/* Portrait Frame */}
+          <div
+            className="relative h-[120px] w-[120px] shrink-0 overflow-hidden rounded-full border-2 bg-slate-900 sm:h-[132px] sm:w-[132px]"
+            style={{
+              borderColor: habitat.accentHex,
+              boxShadow:
+                runtime.speaking && !runtime.muted
+                  ? `0 0 24px ${habitat.accentHex}66`
+                  : `0 0 0 4px ${habitat.accentHex}1F`,
+            }}
+          >
+            {!imgFailed && character.appearance.avatarUrl ? (
+              <img
+                src={character.appearance.avatarUrl}
+                alt={`${character.name} live avatar`}
+                referrerPolicy="no-referrer"
+                onError={() => setImgFailed(true)}
+                className="h-full w-full object-cover object-top"
+              />
+            ) : (
+              <div className="flex h-full w-full items-center justify-center text-2xl font-bold text-slate-200">
+                {character.name.slice(0, 1)}
+              </div>
+            )}
+          </div>
+
+          {/* Viseme-Driven Lip-Sync Indicator */}
+          <div
+            aria-hidden="true"
+            className="absolute -bottom-2.5 left-1/2 flex h-6 w-14 -translate-x-1/2 items-center justify-center rounded-full border bg-slate-950/90 backdrop-blur-sm"
+            style={{ borderColor: `${habitat.accentHex}99` }}
+          >
+            <svg viewBox="0 0 40 20" className="h-4 w-9">
+              <ellipse
+                cx="20"
+                cy="10"
+                rx={Math.max(5, 10 * activeViseme.width)}
+                ry={Math.max(1.6, 7.5 * activeViseme.open)}
+                fill={runtime.speaking && !runtime.muted ? habitat.accentHex : '#64748b'}
+              />
+            </svg>
+          </div>
+        </div>
+      </div>
+
+      {/* Tile Footer: Name Label + Mute / Speak Controls */}
+      <div className="flex shrink-0 items-center justify-between gap-2 bg-slate-950/65 px-3.5 py-2.5 backdrop-blur-md">
+        <div className="min-w-0">
+          <p className="truncate text-sm font-semibold text-white">{character.name}</p>
+          <p className="truncate text-[11px] text-slate-400">
+            {character.role === 'director' ? 'Director' : 'Friendbot'} · {character.model.modelClass}
+          </p>
+        </div>
+
+        <div className="flex shrink-0 items-center gap-1.5">
+          <button
+            type="button"
+            disabled={runtime.muted}
+            onClick={onSpeakSample}
+            aria-label={`Speak line as ${character.name}`}
+            title="Play voice & viseme lip-sync"
+            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/90 px-2.5 text-[11px] font-medium text-slate-200 transition-colors hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-40"
+          >
+            <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+            Speak
+          </button>
+
+          <button
+            type="button"
+            onClick={onToggleMute}
+            aria-label={runtime.muted ? `Unmute ${character.name}` : `Mute ${character.name}`}
+            title={runtime.muted ? 'Unmute agent TTS' : 'Mute agent TTS'}
+            className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+              runtime.muted
+                ? 'border-rose-500/60 bg-rose-500/20 text-rose-300'
+                : 'border-slate-700 bg-slate-900/90 text-slate-200 hover:border-slate-500'
+            }`}
+          >
+            {runtime.muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+          </button>
+        </div>
+      </div>
+
+      {/* Resize Handle */}
+      <div
+        onPointerDown={onStartResize}
+        aria-hidden="true"
+        className="absolute bottom-0 right-0 hidden h-3.5 w-3.5 cursor-nwse-resize md:block"
+        style={{
+          background:
+            'linear-gradient(135deg, transparent 52%, rgba(226,232,240,0.45) 52%, rgba(226,232,240,0.45) 66%, transparent 66%, transparent 80%, rgba(226,232,240,0.45) 80%)',
+        }}
+      />
+    </section>
+  );
+}

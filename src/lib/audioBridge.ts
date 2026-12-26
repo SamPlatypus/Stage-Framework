@@ -6,12 +6,23 @@ export interface SpeakResult {
 }
 
 let activeAudio: HTMLAudioElement | null = null;
+const activeAgentAudio = new Map<string, HTMLAudioElement>();
+
+export function stopAgentSpeech(agentKey: string): void {
+  const existing = activeAgentAudio.get(agentKey);
+  if (existing) {
+    existing.pause();
+    activeAgentAudio.delete(agentKey);
+  }
+}
 
 export function stopAllSpeech(): void {
   if (activeAudio) {
     activeAudio.pause();
     activeAudio = null;
   }
+  activeAgentAudio.forEach((audio) => audio.pause());
+  activeAgentAudio.clear();
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     window.speechSynthesis.cancel();
   }
@@ -21,8 +32,17 @@ export async function speakWithVoiceProfile(
   text: string,
   voice: VoiceProfile,
   kokoroEndpointOverride?: string,
+  options?: { agentKey?: string; allowSimultaneous?: boolean },
 ): Promise<SpeakResult> {
-  stopAllSpeech();
+  const agentKey = options?.agentKey;
+  const allowSimultaneous = Boolean(options?.allowSimultaneous);
+
+  if (allowSimultaneous && agentKey) {
+    stopAgentSpeech(agentKey);
+  } else {
+    stopAllSpeech();
+  }
+
   const endpoint = (kokoroEndpointOverride || voice.kokoroEndpoint || '').trim();
 
   if (voice.engine === 'kokoro' && endpoint) {
@@ -41,16 +61,25 @@ export async function speakWithVoiceProfile(
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
-        activeAudio = audio;
+        if (allowSimultaneous && agentKey) {
+          activeAgentAudio.set(agentKey, audio);
+        } else {
+          activeAudio = audio;
+        }
         await new Promise<void>((resolve, reject) => {
-          audio.onended = () => {
+          const cleanup = () => {
             URL.revokeObjectURL(url);
+            if (agentKey && activeAgentAudio.get(agentKey) === audio) {
+              activeAgentAudio.delete(agentKey);
+            }
             if (activeAudio === audio) activeAudio = null;
+          };
+          audio.onended = () => {
+            cleanup();
             resolve();
           };
           audio.onerror = () => {
-            URL.revokeObjectURL(url);
-            if (activeAudio === audio) activeAudio = null;
+            cleanup();
             reject(new Error('Audio playback failed.'));
           };
           void audio.play().catch(reject);

@@ -44,6 +44,18 @@
         <!-- Draggable / Resizable Windows Layer -->
         <div id="windows-layer" class="windows-layer"></div>
 
+        <!-- Stage View Avatar Gallery Overlay (hidden in Text Mode) -->
+        <div
+          id="stage-overlay"
+          class="stage-overlay"
+          data-stage-bg="dim-studio"
+          role="region"
+          aria-label="Stage View Avatar Gallery"
+          hidden
+        >
+          <div id="stage-tiles-layer" class="stage-tiles-layer"></div>
+        </div>
+
         <!-- Active Broadcast Banner (floating read-only cue) -->
         <div id="broadcast-banner" class="broadcast-banner" hidden>
           <div class="broadcast-copy">
@@ -222,6 +234,29 @@
         </button>
 
         <div id="taskbar-windows" class="taskbar-windows" role="group" aria-label="Open windows"></div>
+
+        <button
+          type="button"
+          id="stage-mode-btn"
+          class="stage-mode-btn"
+          aria-pressed="false"
+        >
+          Stage View
+        </button>
+
+        <div id="stage-mode-controls" class="stage-mode-controls" hidden>
+          <select id="stage-bg-select" class="stage-bg-select" aria-label="Stage background">
+            <option value="dim-studio">Dim Studio</option>
+            <option value="neon-void">Neon Void</option>
+            <option value="pure-black">Pure Black</option>
+            <option value="custom">Custom</option>
+          </select>
+          <label id="stage-bg-file-label" class="mini-btn" hidden>
+            Image
+            <input type="file" id="stage-bg-file" accept="image/*" hidden />
+          </label>
+          <button type="button" id="stage-speak-all-btn" class="mini-btn">Speak All</button>
+        </div>
 
         <div class="system-tray" aria-label="System Tray">
           <span class="tray-item" id="tray-bots" title="Active FriendBot windows">Bots: 0</span>

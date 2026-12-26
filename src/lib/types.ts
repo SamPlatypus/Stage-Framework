@@ -28,11 +28,28 @@ export interface VoiceProfile {
   inflection: 'neutral' | 'warm' | 'crisp' | 'expressive' | 'measured';
 }
 
+export type IdleAnimationKind = 'breathing' | 'ear-twitch' | 'tail-flick' | 'head-tilt';
+
+export interface HabitatConfig {
+  label: string;
+  backgroundCss: string;
+  accentHex: string;
+}
+
+export interface AvatarSkeletonConfig {
+  earStyle: 'none' | 'antenna' | 'bot-fin';
+  tailStyle: 'none' | 'pointer' | 'cable';
+  visemeMap: Record<'REST' | 'MBP' | 'FV' | 'EE' | 'AA' | 'OH' | 'OO' | 'SZ', { open: number; width: number }>;
+}
+
 export interface AppearanceConfig {
   avatarUrl: string;
   accentTone: AccentTone;
   silhouette: 'portrait' | 'automaton' | 'engineer' | 'scout';
   idleMood: string;
+  habitat?: HabitatConfig;
+  idleAnimation?: IdleAnimationKind;
+  skeleton?: AvatarSkeletonConfig;
 }
 
 export interface BehaviorState {

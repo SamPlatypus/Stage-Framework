@@ -5,21 +5,25 @@ import {
   Download,
   ExternalLink,
   Grid,
+  Image as ImageIcon,
   LayoutGrid,
   Mic,
   MicOff,
   Minus,
+  Monitor,
   Plus,
   Radio,
   RotateCcw,
   Send,
   Settings,
   Square,
+  Video,
   Volume2,
   VolumeX,
   X,
 } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
+import { StageAvatarTile } from './StageAvatarTile';
 import { startLocalDictation, type SpeechRecognitionController } from '../lib/audioBridge';
 import { generateLocalLaunchScript } from '../lib/stageEngine';
 import type {
@@ -51,9 +55,40 @@ interface DesktopThemeState {
   snapGrid: boolean;
 }
 
+export type StageBgPreset = 'dim-studio' | 'neon-void' | 'pure-black' | 'custom';
+
 const BOUNDS_KEY = 'stage-os-bounds-v1';
 const DESKTOP_THEME_KEY = 'stage-os-theme-v1';
+const STAGE_VIEW_KEY = 'stage-os-view-prefs-v1';
 const GRID_SIZE = 24;
+
+function getStageBackgroundStyle(preset: StageBgPreset, customBg: string): React.CSSProperties {
+  if (preset === 'pure-black') {
+    return { backgroundColor: '#000000', backgroundImage: 'none' };
+  }
+  if (preset === 'neon-void') {
+    return {
+      backgroundColor: '#05070d',
+      backgroundImage:
+        'radial-gradient(circle at 50% 0%, rgba(56,189,248,0.16), transparent 45%), radial-gradient(circle at 50% 100%, rgba(16,185,129,0.11), transparent 42%), linear-gradient(to right, rgba(56,189,248,0.08) 1px, transparent 1px), linear-gradient(to bottom, rgba(56,189,248,0.08) 1px, transparent 1px)',
+      backgroundSize: '100% 100%, 100% 100%, 40px 40px, 40px 40px',
+    };
+  }
+  if (preset === 'custom' && customBg.trim()) {
+    return {
+      backgroundColor: '#05070d',
+      backgroundImage: `linear-gradient(rgba(5,7,13,0.42), rgba(5,7,13,0.62)), url("${customBg.trim()}")`,
+      backgroundSize: 'cover',
+      backgroundPosition: 'center',
+    };
+  }
+  // Dim Studio (soft overhead spotlight)
+  return {
+    backgroundColor: '#0b0e13',
+    backgroundImage:
+      'radial-gradient(ellipse 68% 54% at 50% -6%, rgba(226,232,240,0.22), rgba(148,163,184,0.06) 45%, transparent 72%), linear-gradient(180deg, #11161f 0%, #090c11 100%)',
+  };
+}
 
 const ACCENTS = [
   { hex: '#3b82f6', label: 'Cobalt' },
@@ -112,7 +147,8 @@ interface DesktopOsViewProps {
   onToggleThemeMode: (mode: 'light' | 'dark') => void;
   onDispatchPrompt: (text: string, mode: 'prompt' | 'broadcast', targetWindowId: 'all' | string) => void;
   onToggleMute: (windowId: string) => void;
-  onSpeak: (windowId: string, text: string) => void;
+  onSpeak: (windowId: string, text: string, allowSimultaneous?: boolean) => void;
+  onSpeakAll: () => void;
   onRemoveWindow: (windowId: string) => void;
   onMountCharacter: (characterId: string) => void;
   onUpdateCharacter: (char: RigForgeCharacter) => void;
@@ -133,6 +169,7 @@ export function DesktopOsView({
   onDispatchPrompt,
   onToggleMute,
   onSpeak,
+  onSpeakAll,
   onRemoveWindow,
   onMountCharacter,
   onUpdateCharacter,
@@ -141,6 +178,7 @@ export function DesktopOsView({
   onNavigateTab,
 }: DesktopOsViewProps) {
   const desktopRef = useRef<HTMLDivElement | null>(null);
+  const customBgFileRef = useRef<HTMLInputElement | null>(null);
   const zCounterRef = useRef(40);
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuTab, setMenuTab] = useState<'stage' | 'add' | 'themes' | 'models' | 'servers'>('stage');
@@ -155,6 +193,37 @@ export function DesktopOsView({
   );
   const [probeRows, setProbeRows] = useState<Array<{ label: string; detail: string; ok: boolean }>>([]);
   const [probing, setProbing] = useState(false);
+
+  const [viewMode, setViewMode] = useState<'text' | 'stage'>('text');
+  const [stageBg, setStageBg] = useState<StageBgPreset>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STAGE_VIEW_KEY) || '{}') as {
+        stageBg?: StageBgPreset;
+      };
+      return saved.stageBg ?? 'dim-studio';
+    } catch {
+      return 'dim-studio';
+    }
+  });
+  const [stageCustomBg, setStageCustomBg] = useState<string>(() => {
+    try {
+      const saved = JSON.parse(localStorage.getItem(STAGE_VIEW_KEY) || '{}') as {
+        stageCustomBg?: string;
+      };
+      return saved.stageCustomBg ?? '';
+    } catch {
+      return '';
+    }
+  });
+  const [customBgOpen, setCustomBgOpen] = useState(false);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STAGE_VIEW_KEY, JSON.stringify({ stageBg, stageCustomBg }));
+    } catch {
+      // ignore storage quota errors
+    }
+  }, [stageBg, stageCustomBg]);
 
   const [osTheme, setOsTheme] = useState<DesktopThemeState>(() => {
     try {
@@ -172,7 +241,7 @@ export function DesktopOsView({
     } catch {
       // ignore
     }
-    return computeTiled(windows, 1180, 680);
+    return computeTiled(windows, 1020, 680);
   });
 
   // Sync newly mounted windows with default cascaded positions
@@ -256,18 +325,38 @@ export function DesktopOsView({
     };
   }, []);
 
-  // Re-tile cleanly on first mount when viewport size is known if bounds never customized
+  // Fit cleanly inside actual desktop viewport width on first mount so right-column tiles never clip
   const hasTiledRef = useRef(false);
   useEffect(() => {
     if (hasTiledRef.current) return;
     hasTiledRef.current = true;
     const saved = localStorage.getItem(BOUNDS_KEY);
-    if (!saved && desktopRef.current) {
-      const rect = desktopRef.current.getBoundingClientRect();
-      if (rect.width > 400 && rect.height > 300) {
-        setBoundsMap(computeTiled(windows, rect.width, rect.height));
-      }
+    if (!desktopRef.current) return;
+    const rect = desktopRef.current.getBoundingClientRect();
+    if (rect.width <= 400 || rect.height <= 300) return;
+
+    if (!saved) {
+      setBoundsMap(computeTiled(windows, rect.width, rect.height));
+      return;
     }
+
+    // Also softly clamp persisted bounds if viewport is narrower than saved positions
+    setBoundsMap((prev) => {
+      let changed = false;
+      const next = { ...prev };
+      Object.keys(next).forEach((key) => {
+        const b = next[key];
+        if (!b || b.maximized) return;
+        const maxW = Math.max(290, rect.width - 24);
+        const w = Math.min(b.w, maxW);
+        const x = Math.max(0, Math.min(b.x, rect.width - w - 12));
+        if (w !== b.w || x !== b.x) {
+          next[key] = { ...b, x, w };
+          changed = true;
+        }
+      });
+      return changed ? next : prev;
+    });
   }, [windows]);
 
   const bringToFront = (windowId: string) => {
@@ -285,10 +374,14 @@ export function DesktopOsView({
 
   const snap = (val: number) => (osTheme.snapGrid ? Math.round(val / GRID_SIZE) * GRID_SIZE : Math.round(val));
 
-  const startDrag = (e: ReactPointerEvent<HTMLDivElement>, windowId: string) => {
+  const startDrag = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    windowId: string,
+    ignoreMaximized = false,
+  ) => {
     if ((e.target as HTMLElement).closest('button') || window.innerWidth < 768) return;
     const current = boundsMap[windowId];
-    if (!current || current.maximized) return;
+    if (!current || (current.maximized && !ignoreMaximized)) return;
     e.preventDefault();
     bringToFront(windowId);
 
@@ -318,10 +411,14 @@ export function DesktopOsView({
     window.addEventListener('pointerup', handleUp);
   };
 
-  const startResize = (e: ReactPointerEvent<HTMLDivElement>, windowId: string) => {
+  const startResize = (
+    e: ReactPointerEvent<HTMLDivElement>,
+    windowId: string,
+    ignoreMaximized = false,
+  ) => {
     if (window.innerWidth < 768) return;
     const current = boundsMap[windowId];
-    if (!current || current.maximized) return;
+    if (!current || (current.maximized && !ignoreMaximized)) return;
     e.preventDefault();
     e.stopPropagation();
     bringToFront(windowId);
@@ -519,8 +616,14 @@ export function DesktopOsView({
           />
         )}
 
-        {/* Left Desktop Shortcut Column (Desktop only) */}
-        <div className="absolute left-3 top-3 z-[2] hidden flex-col gap-2 md:flex">
+        {/* Left Desktop Shortcut Column (Desktop only, hidden in Stage Mode) */}
+        <div
+          className={
+            viewMode === 'stage'
+              ? 'hidden'
+              : 'absolute left-3 top-3 z-[2] hidden flex-col gap-2 md:flex'
+          }
+        >
           {[
             { label: 'Command', icon: LayoutGrid, action: () => { setMenuTab('stage'); setMenuOpen(true); } },
             { label: 'Tile All', icon: Grid, action: tileAll },
@@ -567,8 +670,14 @@ export function DesktopOsView({
           </div>
         )}
 
-        {/* Windows Canvas */}
-        <div className="relative flex flex-col gap-3 p-3 pb-16 md:block md:h-full md:p-0">
+        {/* Windows Canvas (Text Mode) */}
+        <div
+          className={
+            viewMode === 'stage'
+              ? 'hidden pointer-events-none'
+              : 'relative flex flex-col gap-3 p-3 pb-16 transition-opacity duration-200 md:block md:h-full md:p-0 opacity-100'
+          }
+        >
           {windows.map((win) => {
             const char = charById.get(win.characterId);
             const b = boundsMap[win.windowId];
@@ -841,6 +950,134 @@ export function DesktopOsView({
             );
           })}
         </div>
+
+        {/* Full-Viewport Stage Mode Overlay (inherits window arrangement) */}
+        {viewMode === 'stage' && (
+          <div
+            data-testid="stage-mode-overlay"
+            data-stage-bg={stageBg}
+            role="region"
+            aria-label="Stage View Avatar Gallery"
+            className="anim-stage-enter absolute inset-0 z-[700] overflow-y-auto md:overflow-hidden"
+            style={getStageBackgroundStyle(stageBg, stageCustomBg)}
+          >
+            {/* Subtle top label so users know layout is preserved */}
+            {windows.length === 0 ? (
+              <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-slate-300">
+                <p className="text-sm font-medium">No agents currently mounted on stage.</p>
+                <button
+                  type="button"
+                  onClick={() => setViewMode('text')}
+                  className="rounded-lg border border-slate-600 bg-slate-900 px-3.5 py-2 text-xs font-semibold text-white hover:bg-slate-800"
+                >
+                  Return to Text View
+                </button>
+              </div>
+            ) : (
+              <div className="relative flex flex-col gap-3 p-3 pb-16 md:block md:h-full md:p-0">
+                {windows.map((win, idx) => {
+                  const char = charById.get(win.characterId);
+                  if (!char) return null;
+                  const fallbackSlot = {
+                    x: 92 + (idx % 2) * 480,
+                    y: 16 + Math.floor(idx / 2) * 290,
+                    w: 440,
+                    h: 270,
+                    z: 10 + idx,
+                  };
+                  const b = boundsMap[win.windowId] ?? fallbackSlot;
+                  const latestSpeech = [...events]
+                    .reverse()
+                    .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
+
+                  return (
+                    <StageAvatarTile
+                      key={win.windowId}
+                      runtime={win}
+                      character={char}
+                      latestSpeechText={latestSpeech?.text || char.appearance.idleMood}
+                      bounds={{ x: b.x, y: b.y, w: b.w, h: b.h, z: b.z }}
+                      isFocused={focusedId === win.windowId}
+                      onFocus={() => bringToFront(win.windowId)}
+                      onStartDrag={(e) => startDrag(e, win.windowId, true)}
+                      onStartResize={(e) => startResize(e, win.windowId, true)}
+                      onToggleMute={() => onToggleMute(win.windowId)}
+                      onSpeakSample={() =>
+                        onSpeak(win.windowId, latestSpeech?.text || char.appearance.idleMood, true)
+                      }
+                    />
+                  );
+                })}
+              </div>
+            )}
+
+            {/* Custom Stage Background Picker Popover (only when custom preset selected) */}
+            {stageBg === 'custom' && customBgOpen && (
+              <div
+                role="dialog"
+                aria-label="Custom Stage Background"
+                className="fixed bottom-12 right-3 z-[960] w-[min(340px,calc(100vw-24px))] space-y-2.5 rounded-xl border border-slate-700 bg-slate-950/95 p-3.5 text-xs text-slate-100 shadow-2xl backdrop-blur-xl"
+              >
+                <div className="flex items-center justify-between">
+                  <span className="font-semibold">Custom Stage Background</span>
+                  <button
+                    type="button"
+                    onClick={() => setCustomBgOpen(false)}
+                    aria-label="Close background picker"
+                    className="rounded p-1 hover:bg-slate-800"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                </div>
+                <div className="space-y-1">
+                  <label htmlFor="stage-custom-bg-url" className="text-[11px] text-slate-400">
+                    Image URL or local path
+                  </label>
+                  <input
+                    id="stage-custom-bg-url"
+                    type="text"
+                    value={stageCustomBg}
+                    onChange={(e) => setStageCustomBg(e.target.value)}
+                    placeholder="https://... or /backgrounds/stage.jpg"
+                    className="w-full rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 font-mono text-[11px] text-slate-100"
+                  />
+                </div>
+                <div className="flex items-center justify-between gap-2">
+                  <input
+                    ref={customBgFileRef}
+                    type="file"
+                    accept="image/*"
+                    className="hidden"
+                    onChange={(e) => {
+                      const file = e.target.files?.[0];
+                      if (!file) return;
+                      const reader = new FileReader();
+                      reader.onload = () => setStageCustomBg(String(reader.result || ''));
+                      reader.readAsDataURL(file);
+                    }}
+                  />
+                  <button
+                    type="button"
+                    onClick={() => customBgFileRef.current?.click()}
+                    className="inline-flex items-center gap-1.5 rounded-md border border-slate-700 bg-slate-900 px-2.5 py-1.5 text-[11px] font-medium hover:bg-slate-800"
+                  >
+                    <ImageIcon className="h-3.5 w-3.5" />
+                    Choose Local File
+                  </button>
+                  {stageCustomBg && (
+                    <button
+                      type="button"
+                      onClick={() => setStageCustomBg('')}
+                      className="rounded-md px-2 py-1 text-[11px] text-slate-400 hover:bg-slate-800 hover:text-white"
+                    >
+                      Clear
+                    </button>
+                  )}
+                </div>
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Command Center Start Menu */}
         {menuOpen && (
@@ -1222,7 +1459,7 @@ export function DesktopOsView({
           Command
         </button>
 
-        <div className="flex min-w-0 flex-1 items-center gap-1.5 overflow-x-auto">
+        <div className="hidden min-w-0 flex-1 items-center gap-1.5 overflow-x-auto sm:flex">
           {windows.map((win) => {
             const char = charById.get(win.characterId);
             const b = boundsMap[win.windowId];
@@ -1252,17 +1489,86 @@ export function DesktopOsView({
           })}
         </div>
 
+        {/* Stage View / Text View Toggle (Prominent System Tray Action) */}
+        <button
+          type="button"
+          data-testid="stage-view-toggle"
+          onClick={() => {
+            setMenuOpen(false);
+            setCustomBgOpen(false);
+            setViewMode((prev) => (prev === 'text' ? 'stage' : 'text'));
+          }}
+          className={`inline-flex h-7 shrink-0 items-center gap-1.5 whitespace-nowrap rounded-md border px-2.5 text-xs font-semibold transition-colors ${
+            viewMode === 'stage'
+              ? 'border-blue-500 bg-blue-600 text-white hover:bg-blue-500'
+              : 'border-slate-300 bg-slate-900 text-white hover:bg-slate-800 dark:border-blue-500/60 dark:bg-blue-600 dark:hover:bg-blue-500'
+          }`}
+        >
+          {viewMode === 'stage' ? (
+            <>
+              <Monitor className="h-3.5 w-3.5" aria-hidden="true" />
+              Text View
+            </>
+          ) : (
+            <>
+              <Video className="h-3.5 w-3.5" aria-hidden="true" />
+              Stage View
+            </>
+          )}
+        </button>
+
+        {/* Stage Background Selector — visible ONLY in Stage Mode */}
+        {viewMode === 'stage' && (
+          <div className="flex shrink-0 items-center gap-1.5">
+            <select
+              aria-label="Stage background"
+              data-testid="stage-bg-select"
+              value={stageBg}
+              onChange={(e) => {
+                const next = e.target.value as StageBgPreset;
+                setStageBg(next);
+                setCustomBgOpen(next === 'custom');
+              }}
+              className="h-7 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-medium text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
+            >
+              <option value="dim-studio">Dim Studio</option>
+              <option value="neon-void">Neon Void</option>
+              <option value="pure-black">Pure Black</option>
+              <option value="custom">Custom</option>
+            </select>
+            {stageBg === 'custom' && (
+              <button
+                type="button"
+                onClick={() => setCustomBgOpen((prev) => !prev)}
+                aria-label="Configure custom stage background"
+                className="inline-flex h-7 items-center gap-1 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-medium text-slate-800 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200"
+              >
+                <ImageIcon className="h-3 w-3" aria-hidden="true" />
+                Image
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={onSpeakAll}
+              className="hidden h-7 items-center gap-1 whitespace-nowrap rounded-md border border-slate-300 bg-slate-100 px-2 text-[11px] font-medium text-slate-800 hover:bg-slate-200 sm:inline-flex dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+            >
+              <Volume2 className="h-3 w-3" aria-hidden="true" />
+              Speak All
+            </button>
+          </div>
+        )}
+
         {/* System Tray */}
-        <div className="flex shrink-0 items-center gap-2.5 border-l border-slate-300 pl-3 font-mono text-[11px] tabular-nums text-slate-500 dark:border-slate-800 dark:text-slate-400">
+        <div className="hidden shrink-0 items-center gap-2.5 border-l border-slate-300 pl-3 font-mono text-[11px] tabular-nums text-slate-500 sm:flex dark:border-slate-800 dark:text-slate-400">
           <span>{visibleCount}/{windows.length} Bots</span>
-          <span className="hidden sm:inline" aria-hidden="true">|</span>
-          <span className="hidden sm:inline">{totalTokens} tok</span>
-          <span className="hidden md:inline" aria-hidden="true">|</span>
-          <span className="hidden md:inline">
+          <span className="hidden xl:inline" aria-hidden="true">|</span>
+          <span className="hidden xl:inline">{totalTokens} tok</span>
+          <span className="hidden lg:inline" aria-hidden="true">|</span>
+          <span className="hidden lg:inline">
             {hostMetrics ? `MEM ${hostMetrics.memoryMb}MB` : 'LOCAL'}
           </span>
-          <span className="hidden lg:inline" aria-hidden="true">|</span>
-          <span className="hidden lg:inline">{isDispatching ? 'Running' : 'Ready'}</span>
+          <span className="hidden xl:inline" aria-hidden="true">|</span>
+          <span className="hidden xl:inline">{isDispatching ? 'Running' : 'Ready'}</span>
           <span aria-hidden="true">|</span>
           <span>{clock}</span>
         </div>

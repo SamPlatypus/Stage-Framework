@@ -18,12 +18,45 @@ import {
   synthesizeLocalAgentReply,
 } from './stageEngine';
 
+import {
+  getActiveVisemeAt,
+  getTimelineDurationMs,
+  textToVisemeTimeline,
+} from './visemeEngine';
+
 test('all default .rigforge packages pass strict validation', () => {
   assert.equal(DEFAULT_CHARACTERS.length, 4);
   for (const char of DEFAULT_CHARACTERS) {
     const result = validateRigForge(char);
     assert.equal(result.ok, true, `${char.name} failed validation: ${JSON.stringify(result.issues)}`);
   }
+});
+
+test('all default characters define distinct habitat DNA, idle animation, and skeleton config', () => {
+  const habitats = new Set(DEFAULT_CHARACTERS.map((c) => c.appearance.habitat?.label));
+  assert.equal(habitats.size, 4, 'Each default character should have its own habitat DNA');
+  for (const char of DEFAULT_CHARACTERS) {
+    assert.ok(char.appearance.habitat?.backgroundCss, `${char.name} missing habitat backgroundCss`);
+    assert.ok(char.appearance.habitat?.accentHex, `${char.name} missing habitat accentHex`);
+    assert.ok(char.appearance.idleAnimation, `${char.name} missing idleAnimation`);
+    assert.ok(char.appearance.skeleton, `${char.name} missing skeleton config`);
+  }
+});
+
+test('viseme engine builds deterministic lip-sync timeline and looks up active shapes', () => {
+  const timeline = textToVisemeTimeline('Map open!', 1.0);
+  assert.ok(timeline.length >= 6);
+  assert.equal(timeline[0].code, 'MBP');
+  assert.equal(timeline[1].code, 'AA');
+  const duration = getTimelineDurationMs(timeline);
+  assert.ok(duration > 300);
+
+  const midFrame = getActiveVisemeAt(timeline, timeline[1].startMs + 5);
+  assert.equal(midFrame.code, 'AA');
+  assert.ok(midFrame.open > 0.7);
+
+  const endFrame = getActiveVisemeAt(timeline, duration + 500);
+  assert.equal(endFrame.code, 'REST');
 });
 
 test('parseRigForgeJson rejects malformed JSON and invalid schemas cleanly', () => {

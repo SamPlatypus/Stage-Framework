@@ -10,6 +10,247 @@
   let totalTokens = 0;
   let stageBusy = false;
   let focusedWindowId = null;
+  let viewMode = 'text';
+  let stageBg = 'dim-studio';
+  let stageCustomBg = '';
+  const speakingState = new Map(); // windowId -> { startedAt, durationMs, timerId, text }
+  let visemeRaf = null;
+
+  const VISEME_SHAPES = {
+    REST: { open: 0.08, width: 0.85 },
+    MBP: { open: 0.05, width: 0.92 },
+    FV: { open: 0.24, width: 1.05 },
+    EE: { open: 0.42, width: 1.2 },
+    AA: { open: 0.92, width: 1.02 },
+    OH: { open: 0.78, width: 0.68 },
+    OO: { open: 0.52, width: 0.54 },
+    SZ: { open: 0.28, width: 1.12 },
+  };
+
+  function charToViseme(ch) {
+    const c = ch.toLowerCase();
+    if ('mbp'.includes(c)) return 'MBP';
+    if ('fv'.includes(c)) return 'FV';
+    if ('ei'.includes(c)) return 'EE';
+    if (c === 'a') return 'AA';
+    if (c === 'o') return 'OH';
+    if ('uw'.includes(c)) return 'OO';
+    if ('szctd'.includes(c)) return 'SZ';
+    return 'REST';
+  }
+
+  function startAgentSpeech(win, char, text) {
+    if (win.muted) return;
+    const prev = speakingState.get(win.windowId);
+    if (prev && prev.timerId) clearTimeout(prev.timerId);
+    const line = String(text || char.appearance.idleMood || `${char.name} ready.`);
+    const durationMs = Math.min(6000, Math.max(2200, line.length * 72));
+    const startedAt = performance.now();
+    const timerId = setTimeout(() => {
+      speakingState.delete(win.windowId);
+      renderStageTiles();
+    }, durationMs);
+    speakingState.set(win.windowId, { startedAt, durationMs, timerId, text: line });
+
+    // Best-effort browser TTS (do not cancel other simultaneous agents)
+    if ('speechSynthesis' in window) {
+      const u = new SpeechSynthesisUtterance(line);
+      u.pitch = (char.voice && char.voice.pitch) || 1;
+      u.rate = (char.voice && char.voice.speed) || 1;
+      window.speechSynthesis.speak(u);
+    }
+
+    ensureVisemeLoop();
+    renderStageTiles();
+  }
+
+  function stopAgentSpeech(windowId) {
+    const st = speakingState.get(windowId);
+    if (st && st.timerId) clearTimeout(st.timerId);
+    speakingState.delete(windowId);
+    renderStageTiles();
+  }
+
+  function ensureVisemeLoop() {
+    if (visemeRaf !== null) return;
+    const tick = () => {
+      if (speakingState.size === 0 || viewMode !== 'stage') {
+        visemeRaf = null;
+        return;
+      }
+      const now = performance.now();
+      speakingState.forEach((st, winId) => {
+        const tile = document.querySelector(`[data-stage-win="${winId}"]`);
+        if (!tile) return;
+        const elapsed = (now - st.startedAt) % Math.max(600, st.text.length * 72);
+        const idx = Math.floor(elapsed / 72) % Math.max(1, st.text.length);
+        const code = charToViseme(st.text[idx] || ' ');
+        const shape = VISEME_SHAPES[code] || VISEME_SHAPES.REST;
+        tile.dataset.viseme = code;
+        const mouth = tile.querySelector('ellipse');
+        if (mouth) {
+          mouth.setAttribute('rx', String(Math.max(5, 10 * shape.width)));
+          mouth.setAttribute('ry', String(Math.max(1.4, 7.5 * shape.open)));
+        }
+        const label = tile.querySelector('[data-stage-status]');
+        if (label) label.textContent = `Speaking · ${code}`;
+      });
+      visemeRaf = setTimeout(tick, 65);
+    };
+    visemeRaf = setTimeout(tick, 65);
+  }
+
+  function applyStageBg() {
+    const overlay = document.getElementById('stage-overlay');
+    const fileLabel = document.getElementById('stage-bg-file-label');
+    if (!overlay) return;
+    overlay.setAttribute('data-stage-bg', stageBg);
+    if (fileLabel) fileLabel.hidden = stageBg !== 'custom';
+    if (stageBg === 'custom' && stageCustomBg) {
+      overlay.style.backgroundImage = `linear-gradient(rgba(5,7,13,0.42), rgba(5,7,13,0.62)), url("${stageCustomBg}")`;
+    } else {
+      overlay.style.backgroundImage = '';
+    }
+  }
+
+  function syncViewModeUI() {
+    const overlay = document.getElementById('stage-overlay');
+    const winLayer = document.getElementById('windows-layer');
+    const toggleBtn = document.getElementById('stage-mode-btn');
+    const controls = document.getElementById('stage-mode-controls');
+    const inStage = viewMode === 'stage';
+
+    if (overlay) overlay.hidden = !inStage;
+    if (winLayer) winLayer.hidden = inStage;
+    if (controls) controls.hidden = !inStage;
+    if (toggleBtn) {
+      toggleBtn.textContent = inStage ? 'Text View' : 'Stage View';
+      toggleBtn.setAttribute('aria-pressed', String(inStage));
+    }
+
+    if (inStage) {
+      applyStageBg();
+      renderStageTiles();
+      ensureVisemeLoop();
+    } else {
+      renderWindows();
+    }
+  }
+
+  function renderStageTiles() {
+    if (viewMode !== 'stage') return;
+    const layer = document.getElementById('stage-tiles-layer');
+    if (!layer) return;
+    layer.innerHTML = '';
+
+    windows.forEach((win) => {
+      const char = findChar(win.characterId);
+      if (!char) return;
+      const app = char.appearance || {};
+      const habitat = app.habitat || {
+        label: 'Stage',
+        accentHex: app.accentColor || '#60a5fa',
+        backgroundCss: 'radial-gradient(circle at 50% 25%, rgba(96,165,250,0.2), transparent 60%), #11161d',
+      };
+      const idle = app.idleAnimation || 'breathing';
+      const speaking = !win.muted && speakingState.has(win.windowId);
+      const latestAgentMsg = [...win.messages].reverse().find((m) => m.role === 'agent');
+      const speechSample = (latestAgentMsg && latestAgentMsg.text) || app.idleMood || `${char.name} ready.`;
+
+      const tile = document.createElement('section');
+      tile.className = 'stage-tile';
+      tile.dataset.stageWin = win.windowId;
+      tile.dataset.speaking = speaking ? 'true' : 'false';
+      tile.dataset.viseme = 'REST';
+      tile.setAttribute('aria-label', `${char.name} stage tile`);
+      tile.style.left = `${win.x}px`;
+      tile.style.top = `${win.y}px`;
+      tile.style.width = `${win.w}px`;
+      tile.style.height = `${win.h}px`;
+      tile.style.zIndex = String(win.z);
+      tile.style.background = habitat.backgroundCss;
+      tile.style.setProperty('--tile-accent', habitat.accentHex);
+      tile.style.borderColor = speaking ? habitat.accentHex : `${habitat.accentHex}77`;
+      tile.style.boxShadow = speaking
+        ? `0 0 0 1px ${habitat.accentHex}, 0 0 28px ${habitat.accentHex}55`
+        : `0 10px 30px rgba(0,0,0,0.45), 0 0 16px ${habitat.accentHex}22`;
+
+      const earHtml =
+        app.earStyle === 'antenna'
+          ? `<div class="stage-ears ${idle === 'ear-twitch' ? 'idle-ear-twitch' : ''}"><span style="display:block;width:2px;height:18px;background:${escapeHtml(habitat.accentHex)}"></span><span style="display:block;width:2px;height:22px;background:${escapeHtml(habitat.accentHex)}"></span></div>`
+          : app.earStyle === 'bot-fin'
+            ? `<div class="stage-ears ${idle === 'ear-twitch' ? 'idle-ear-twitch' : ''}"><span style="display:block;width:12px;height:14px;border-radius:8px 8px 0 0;border:1px solid ${escapeHtml(habitat.accentHex)};border-bottom:none;background:${escapeHtml(habitat.accentHex)}33"></span><span style="display:block;width:12px;height:14px;border-radius:8px 8px 0 0;border:1px solid ${escapeHtml(habitat.accentHex)};border-bottom:none;background:${escapeHtml(habitat.accentHex)}33"></span></div>`
+            : '';
+
+      const tailHtml =
+        app.tailStyle === 'cable'
+          ? `<svg class="stage-tail ${idle === 'tail-flick' ? 'idle-tail-flick' : ''}" viewBox="0 0 64 40" aria-hidden="true"><path d="M2 24 C20 6, 38 36, 58 14" fill="none" stroke="${escapeHtml(habitat.accentHex)}" stroke-width="2.5" stroke-linecap="round"/></svg>`
+          : app.tailStyle === 'pointer'
+            ? `<svg class="stage-tail ${idle === 'tail-flick' ? 'idle-tail-flick' : ''}" viewBox="0 0 64 40" aria-hidden="true"><path d="M2 20 Q28 4 56 18 Q36 28 2 20 Z" fill="${escapeHtml(habitat.accentHex)}88" stroke="${escapeHtml(habitat.accentHex)}" stroke-width="1.5"/></svg>`
+            : '';
+
+      const bodyIdle = idle === 'head-tilt' ? 'idle-head-tilt' : 'idle-breathing';
+      tile.innerHTML = `
+        <div class="stage-tile-header">
+          <span>${escapeHtml(habitat.label)}</span>
+          <span data-stage-status>${speaking ? 'Speaking' : escapeHtml(idle)}</span>
+        </div>
+        <div class="stage-tile-body">
+          <div class="stage-avatar-rig ${bodyIdle}">
+            ${tailHtml}
+            ${earHtml}
+            <div class="stage-portrait-ring">
+              <img src="${escapeHtml(app.avatarUrl || '')}" alt="${escapeHtml(char.name)} live avatar" />
+            </div>
+            <div class="stage-viseme-pill" aria-hidden="true">
+              <svg viewBox="0 0 40 20" width="34" height="16">
+                <ellipse cx="20" cy="10" rx="8.5" ry="1.4" fill="${speaking ? escapeHtml(habitat.accentHex) : '#64748b'}" />
+              </svg>
+            </div>
+          </div>
+        </div>
+        <div class="stage-tile-footer">
+          <div>
+            <p class="stage-tile-name">${escapeHtml(char.name)}</p>
+            <p class="stage-tile-sub">${escapeHtml(char.role === 'director' ? 'Director' : 'FriendBot')} · ${escapeHtml(char.model.modelClass)}</p>
+          </div>
+          <div class="stage-tile-actions">
+            <button type="button" class="mini-btn" data-st-act="speak" ${win.muted ? 'disabled' : ''}>Speak</button>
+            <button type="button" class="mini-btn" data-st-act="mute" aria-label="${win.muted ? 'Unmute' : 'Mute'} ${escapeHtml(char.name)}">${win.muted ? 'Muted' : 'Mute'}</button>
+          </div>
+        </div>
+        <div class="resize-handle"></div>
+      `;
+
+      tile.querySelector('[data-st-act="speak"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        startAgentSpeech(win, char, speechSample);
+      });
+
+      tile.querySelector('[data-st-act="mute"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        win.muted = !win.muted;
+        if (win.muted) stopAgentSpeech(win.windowId);
+        persist();
+        renderStageTiles();
+      });
+
+      window.FriendBotWM.attachWindowInteractions({
+        el: tile,
+        handleEl: tile.querySelector('.stage-tile-header'),
+        resizeEl: tile.querySelector('.resize-handle'),
+        state: win,
+        getSnap: () => Boolean(theme.snapGrid),
+        onChange: persist,
+        onFocus: (id) => {
+          focusedWindowId = id;
+          renderTaskbar();
+        },
+      });
+
+      layer.appendChild(tile);
+    });
+  }
 
   function loadPersisted() {
     try {
@@ -196,6 +437,12 @@
   }
 
   function renderWindows() {
+    if (viewMode === 'stage') {
+      renderStageTiles();
+      renderTaskbar();
+      updateTray();
+      return;
+    }
     const layer = document.getElementById('windows-layer');
     if (!layer) return;
     layer.innerHTML = '';
@@ -759,6 +1006,41 @@
       a.download = 'launch-stage-local.sh';
       a.click();
       URL.revokeObjectURL(url);
+    });
+
+    // Stage View controls
+    document.getElementById('stage-mode-btn')?.addEventListener('click', () => {
+      toggleCommandMenu(false);
+      viewMode = viewMode === 'text' ? 'stage' : 'text';
+      syncViewModeUI();
+    });
+
+    document.getElementById('stage-bg-select')?.addEventListener('change', (e) => {
+      stageBg = e.target.value;
+      applyStageBg();
+    });
+
+    document.getElementById('stage-bg-file')?.addEventListener('change', (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = () => {
+        stageCustomBg = String(reader.result || '');
+        stageBg = 'custom';
+        applyStageBg();
+      };
+      reader.readAsDataURL(file);
+    });
+
+    document.getElementById('stage-speak-all-btn')?.addEventListener('click', () => {
+      windows.forEach((win) => {
+        if (win.muted) return;
+        const char = findChar(win.characterId);
+        if (!char) return;
+        const latestAgentMsg = [...win.messages].reverse().find((m) => m.role === 'agent');
+        const line = (latestAgentMsg && latestAgentMsg.text) || char.appearance.idleMood;
+        startAgentSpeech(win, char, line);
+      });
     });
 
     // Close Command Center on desktop click outside
