@@ -56,6 +56,7 @@ export function buildWindowContextPacket(
   recentEvents: StageEvent[],
   activeBroadcast: string,
   userInput: string,
+  stageMemoryBlock = '',
 ) {
   const ragHits = searchLocalKnowledge(character.knowledgeBase, `${activeBroadcast} ${userInput}`, 2);
   const transition = evaluateStateMachine(
@@ -77,12 +78,14 @@ export function buildWindowContextPacket(
     .map((hit) => `[${hit.entry.title}] ${hit.entry.content}`)
     .join('\n');
 
+  const memoryClean = stageMemoryBlock.trim();
   const compiledSystemPrompt = [
     character.systemPrompt,
     `Role: ${character.role === 'director' ? 'Director / Stage Manager' : 'Specialized Friendbot'}.`,
     `Active state: ${activeState.label} — ${activeState.instruction} (tone bias: ${activeState.toneBias}).`,
     `Tone profile: ${character.tone.verbosity} verbosity; ${character.tone.responseStyle}; ${character.tone.speakingCadence}.`,
     character.constraints.length > 0 ? `Constraints: ${character.constraints.join(' | ')}` : '',
+    memoryClean ? `Stage Memory (previous sessions):\n${memoryClean}` : '',
     ragBlock ? `Local RAG context:\n${ragBlock}` : '',
     activeBroadcast ? `Director broadcast: "${activeBroadcast}"` : '',
   ]
@@ -109,6 +112,7 @@ export function synthesizeLocalAgentReply(
   ragTitles: string[],
   ragSnippets: string[],
   activeBroadcast: string,
+  stageMemoryTitle = '',
 ): string {
   const cleanPrompt = inputText.trim().replace(/\s+/g, ' ');
   const topicSnippet =
@@ -116,12 +120,15 @@ export function synthesizeLocalAgentReply(
   const firstRag = ragSnippets[0] ?? '';
   const leadRef = ragTitles[0] ? `Drawing on "${ragTitles[0]}": ` : '';
   const cueTail = activeBroadcast ? ` Keeping the Director cue ("${activeBroadcast}") in view.` : '';
+  const memoryTail = stageMemoryTitle.trim()
+    ? ` Recalling prior session "${stageMemoryTitle.trim()}".`
+    : '';
 
   if (character.role === 'director') {
     const ragLine = firstRag
       ? `${leadRef}${firstRag}`
       : 'Aligning active windows around one read-only snapshot before the next round.';
-    return `Stage cue (${activeStateLabel}): On "${topicSnippet}", let each Friendbot report from its own lane without overlap. ${ragLine} Next step: gather archive caveats, hardware constraints, and one fast alternative, then lock the decision.${cueTail}`;
+    return `Stage cue (${activeStateLabel}): On "${topicSnippet}", let each Friendbot report from its own lane without overlap. ${ragLine} Next step: gather archive caveats, hardware constraints, and one fast alternative, then lock the decision.${cueTail}${memoryTail}`;
   }
 
   switch (character.tone.responseStyle) {
@@ -129,25 +136,25 @@ export function synthesizeLocalAgentReply(
       const note = firstRag
         ? `${leadRef}${firstRag}`
         : `Nothing directly indexed yet for "${topicSnippet}", so I will log this carefully as a fresh field note.`;
-      return `${note} From the ${activeStateLabel.toLowerCase()} desk, I would preserve context before committing — small details usually decide how a plan holds up later.${cueTail}`;
+      return `${note} From the ${activeStateLabel.toLowerCase()} desk, I would preserve context before committing — small details usually decide how a plan holds up later.${cueTail}${memoryTail}`;
     }
     case 'pragmatic-builder': {
       const spec = firstRag
         ? `${leadRef}${firstRag}`
         : `Check local endpoints, confirm schema validation, and keep one-way event writes isolated per window.`;
-      return `[${activeStateLabel}] For "${topicSnippet}" — ${spec} Verify outputs through MCP before scaling up additional windows.${cueTail}`;
+      return `[${activeStateLabel}] For "${topicSnippet}" — ${spec} Verify outputs through MCP before scaling up additional windows.${cueTail}${memoryTail}`;
     }
     case 'quick-improv': {
       const angle = firstRag
         ? `${firstRag} Worth testing that first?`
         : `What if we invert "${topicSnippet}" and try the smallest reversible version first?`;
-      return `Quick angle (${activeStateLabel.toLowerCase()}): ${angle} Keeps us fast and leaves room to pivot!`;
+      return `Quick angle (${activeStateLabel.toLowerCase()}): ${angle} Keeps us fast and leaves room to pivot!${memoryTail}`;
     }
     case 'editorial': {
-      return `Reading "${topicSnippet}" in ${activeStateLabel.toLowerCase()} mode. ${leadRef}${firstRag || 'Framing the takeaway clearly before we broadcast wider.'}${cueTail}`;
+      return `Reading "${topicSnippet}" in ${activeStateLabel.toLowerCase()} mode. ${leadRef}${firstRag || 'Framing the takeaway clearly before we broadcast wider.'}${cueTail}${memoryTail}`;
     }
     default: {
-      return `${character.name} (${activeStateLabel}): ${leadRef}${firstRag || `Tracking "${topicSnippet}" inside isolated window context.`}${cueTail}`;
+      return `${character.name} (${activeStateLabel}): ${leadRef}${firstRag || `Tracking "${topicSnippet}" inside isolated window context.`}${cueTail}${memoryTail}`;
     }
   }
 }
@@ -169,8 +176,18 @@ export async function runWindowTurn(params: {
   recentEvents: StageEvent[];
   activeBroadcast: string;
   inputText: string;
+  stageMemoryBlock?: string;
+  stageMemoryTitle?: string;
 }): Promise<AgentTurnResult> {
-  const { character, runtime, recentEvents, activeBroadcast, inputText } = params;
+  const {
+    character,
+    runtime,
+    recentEvents,
+    activeBroadcast,
+    inputText,
+    stageMemoryBlock = '',
+    stageMemoryTitle = '',
+  } = params;
   const startedAt = performance.now();
 
   const packet = buildWindowContextPacket(
@@ -179,6 +196,7 @@ export async function runWindowTurn(params: {
     recentEvents,
     activeBroadcast,
     inputText,
+    stageMemoryBlock,
   );
   const ragTitles = packet.ragHits.map((h) => h.entry.title);
   const ragSnippets = packet.ragHits.map((h) => h.entry.content);
@@ -230,6 +248,7 @@ export async function runWindowTurn(params: {
           ragTitles,
           ragSnippets,
           activeBroadcast,
+          stageMemoryTitle,
         ),
         backend: 'local-sim',
         latencyMs: Math.round(performance.now() - startedAt),
@@ -254,6 +273,7 @@ export async function runWindowTurn(params: {
       ragTitles,
       ragSnippets,
       activeBroadcast,
+      stageMemoryTitle,
     ),
     backend: 'local-sim',
     latencyMs: Math.round(performance.now() - startedAt),

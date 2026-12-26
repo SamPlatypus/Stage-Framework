@@ -24,14 +24,209 @@
   let queueRunning = false;
   let queueGen = 0;
   const BLOCKING_KEY = 'friendbot-os-blocking-v1';
+  const MEMORY_KEY = 'friendbot-os-memory-v1';
   let activeBlocking = 'gallery';
   let blockingMenuOpen = false;
   let spotlightEnabled = false;
   let pinnedSpotlightId = null;
   let customBlockingPresets = [];
+  let memories = [];
+  let expandedMemoryId = null;
+  let memoryFeedbackText = '';
   let liveCaption = null; // { speakerName, accentHex, text, isInterim }
   const speakingState = new Map(); // windowId -> { startedAt, durationMs, timerId, text }
   let visemeRaf = null;
+
+  const MEM_STOP_WORDS = new Set([
+    'the','and','for','that','this','with','from','your','about','into','have','will','what','when',
+    'where','which','would','could','should','they','them','their','there','here','were','been',
+    'being','more','some','such','than','then','also','just','like','keep','make','need','next',
+    'each','only','over','back','very','good','well','does','did','done','last','session','stage',
+    'cue','director','friendbot','ready','window','windows','local','mode','agent','agents','using',
+    'before','after','still','both',
+  ]);
+
+  function loadMemories() {
+    try {
+      const raw = localStorage.getItem(MEMORY_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) memories = parsed;
+    } catch {
+      // ignore corrupted memory state
+    }
+  }
+
+  function saveMemories() {
+    try {
+      localStorage.setItem(MEMORY_KEY, JSON.stringify(memories.slice(0, 30)));
+    } catch {
+      // ignore quota errors
+    }
+  }
+
+  function truncateMem(text, maxLen) {
+    const clean = String(text || '').replace(/\s+/g, ' ').trim();
+    if (clean.length <= maxLen) return clean;
+    return `${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
+  }
+
+  function buildSessionDigestStandalone(customTitle) {
+    const nowIso = new Date().toISOString();
+    const dialogue = [];
+    windows.forEach((w) => {
+      const c = findChar(w.characterId);
+      w.messages.forEach((m) => {
+        if (m.role === 'user' || m.role === 'agent' || (m.role === 'system' && m.sender === 'Director Broadcast')) {
+          dialogue.push({ winId: w.windowId, charId: w.characterId, name: c ? c.name : m.sender, role: m.role, text: m.text });
+        }
+      });
+    });
+
+    const userPrompts = dialogue.filter((d) => d.role === 'user' || d.role === 'system');
+    const firstPrompt = userPrompts[0] ? userPrompts[0].text : '';
+    const latestPrompt = userPrompts.length ? userPrompts[userPrompts.length - 1].text : '';
+    const bClean = (activeBroadcast || '').trim();
+    const title =
+      (customTitle && customTitle.trim()) ||
+      (bClean ? truncateMem(bClean, 48) : '') ||
+      (firstPrompt ? truncateMem(firstPrompt, 48) : '') ||
+      `Stage Session ${nowIso.slice(0, 10)}`;
+
+    const counts = new Map();
+    [bClean, ...dialogue.slice(-24).map((d) => d.text)].forEach((raw) => {
+      String(raw || '')
+        .toLowerCase()
+        .replace(/[^a-z0-9\s-]/g, ' ')
+        .split(/\s+/)
+        .filter((w) => w.length >= 4 && !MEM_STOP_WORDS.has(w) && !/^\d+$/.test(w))
+        .forEach((w) => counts.set(w, (counts.get(w) || 0) + 1));
+    });
+    const topics = Array.from(counts.entries())
+      .sort((a, b) => b[1] - a[1] || a[0].localeCompare(b[0]))
+      .slice(0, 6)
+      .map(([w]) => w);
+
+    const cast = characters
+      .map((c) => {
+        const last = [...dialogue].reverse().find((d) => d.role === 'agent' && d.charId === c.id);
+        if (!last) return null;
+        return { characterId: c.id, name: c.name, role: c.role, lastUtterance: truncateMem(last.text, 160) };
+      })
+      .filter(Boolean);
+
+    const parts = [];
+    if (bClean) parts.push(`Broadcast cue: "${truncateMem(bClean, 90)}".`);
+    if (latestPrompt && latestPrompt !== bClean) parts.push(`Latest topic: "${truncateMem(latestPrompt, 90)}".`);
+    if (cast.length) parts.push(`Cast (${cast.map((c) => c.name).join(', ')}) wrapped with ${dialogue.length} turns.`);
+    else parts.push(`Captured ${dialogue.length} stage turns.`);
+    if (topics.length) parts.push(`Key terms: ${topics.join(', ')}.`);
+
+    return {
+      id: `mem-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      createdAt: nowIso,
+      summary: truncateMem(parts.join(' '), 340),
+      activeBroadcast: bClean ? truncateMem(bClean, 180) : '',
+      topics,
+      cast,
+      eventCount: dialogue.length,
+      enabled: true,
+    };
+  }
+
+  function buildMemoryContextBlockStandalone(characterId) {
+    const active = memories.filter((m) => m.enabled).slice(0, 3);
+    if (!active.length) return { block: '', title: '' };
+    const lines = active.map((d) => {
+      const dateLabel = String(d.createdAt || '').slice(0, 10);
+      const own = characterId ? (d.cast || []).find((c) => c.characterId === characterId) : null;
+      const base = `[${dateLabel} — ${d.title}] ${d.summary}`;
+      return own ? `${base} (Your prior note: "${truncateMem(own.lastUtterance, 110)}")` : base;
+    });
+    const joined = lines.join('\n');
+    return {
+      block: joined.length > 900 ? `${joined.slice(0, 899)}…` : joined,
+      title: active[0].title,
+    };
+  }
+
+  function renderMemoryPanel() {
+    const tabBtn = document.getElementById('command-tab-memory');
+    const summaryEl = document.getElementById('stage-memory-summary');
+    const countLabel = document.getElementById('memory-count-label');
+    const exportBtn = document.getElementById('memory-export-btn');
+    const clearAllBtn = document.getElementById('memory-clear-all-btn');
+    const fb = document.getElementById('memory-feedback');
+    const list = document.getElementById('memory-list');
+    const activeCount = memories.filter((m) => m.enabled).length;
+
+    if (tabBtn) tabBtn.textContent = memories.length ? `Memory (${memories.length})` : 'Memory';
+    if (summaryEl) summaryEl.textContent = `${activeCount} active digest${activeCount === 1 ? '' : 's'} injected on next turn`;
+    if (countLabel) countLabel.textContent = `Saved Digests (${memories.length})`;
+    if (exportBtn) exportBtn.disabled = memories.length === 0;
+    if (clearAllBtn) clearAllBtn.hidden = memories.length === 0;
+    if (fb) {
+      fb.hidden = !memoryFeedbackText;
+      fb.textContent = memoryFeedbackText;
+    }
+    if (!list) return;
+    if (!memories.length) {
+      list.innerHTML = '<div class="muted small" style="text-align:center;padding:14px;border:1px dashed var(--border);border-radius:8px;margin:0">No saved stage memories yet. Click End &amp; Save Session after a run.</div>';
+      return;
+    }
+    list.innerHTML = memories
+      .map((mem) => {
+        const exp = expandedMemoryId === mem.id;
+        const details = exp
+          ? `<div class="memory-card-details">
+              ${mem.topics && mem.topics.length ? `<div class="mono" style="font-size:10px">Topics: ${escapeHtml(mem.topics.join(' · '))}</div>` : ''}
+              ${(mem.cast || []).map((c) => `<div><strong>${escapeHtml(c.name)}:</strong> ${escapeHtml(c.lastUtterance)}</div>`).join('')}
+            </div>`
+          : '';
+        return `
+          <div class="memory-card ${mem.enabled ? '' : 'off'}" data-memory-card="${escapeHtml(mem.id)}">
+            <div class="memory-card-head">
+              <div>
+                <button type="button" class="memory-card-title" data-mem-expand="${escapeHtml(mem.id)}">${escapeHtml(mem.title)}</button>
+                <div class="memory-card-meta mono">${escapeHtml(String(mem.createdAt || '').slice(0, 10))} · ${mem.eventCount || 0} turns · ${(mem.cast || []).length} agents</div>
+              </div>
+              <div class="row" style="gap:4px">
+                <button type="button" class="mini-btn stage-toggle-btn ${mem.enabled ? 'active-emerald' : ''}" data-mem-toggle="${escapeHtml(mem.id)}">${mem.enabled ? 'Active' : 'Off'}</button>
+                <button type="button" class="icon-btn" data-mem-del="${escapeHtml(mem.id)}" aria-label="Delete memory ${escapeHtml(mem.title)}">✕</button>
+              </div>
+            </div>
+            <p class="memory-card-summary">${escapeHtml(mem.summary)}</p>
+            ${details}
+          </div>
+        `;
+      })
+      .join('');
+
+    list.querySelectorAll('[data-mem-expand]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-mem-expand');
+        expandedMemoryId = expandedMemoryId === id ? null : id;
+        renderMemoryPanel();
+      });
+    });
+    list.querySelectorAll('[data-mem-toggle]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-mem-toggle');
+        memories = memories.map((m) => (m.id === id ? { ...m, enabled: !m.enabled } : m));
+        saveMemories();
+        renderMemoryPanel();
+      });
+    });
+    list.querySelectorAll('[data-mem-del]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-mem-del');
+        memories = memories.filter((m) => m.id !== id);
+        saveMemories();
+        renderMemoryPanel();
+      });
+    });
+  }
 
   function loadBlockingState() {
     try {
@@ -998,10 +1193,13 @@
 
     stageBusy = true;
     updateTray();
+    const memCtx = buildMemoryContextBlockStandalone(char.id);
     const res = await window.FriendBotMCP.runInference({
       character: char,
       prompt: promptText,
       broadcast: activeBroadcast,
+      memoryBlock: memCtx.block,
+      memoryTitle: memCtx.title,
     });
     totalTokens += res.tokens;
     win.messages.push({
@@ -1306,6 +1504,7 @@
 
     renderModelsMatrix();
     renderLaunchScript();
+    renderMemoryPanel();
   }
 
   function renderModelsMatrix() {
@@ -1422,8 +1621,87 @@
         else if (act === 'probe-mcp') {
           openMenuTab('servers');
           void probeAllServers();
+        } else if (act === 'open-memory') {
+          openMenuTab('memory');
         }
       });
+    });
+
+    const saveCurrentSessionMemory = (customTitle, clearAfter) => {
+      const digest = buildSessionDigestStandalone(customTitle);
+      memories = [digest, ...memories].slice(0, 30);
+      if (clearAfter) {
+        activeBroadcast = '';
+        windows.forEach((w) => {
+          const c = findChar(w.characterId);
+          w.messages = [
+            {
+              role: 'system',
+              sender: 'Stage',
+              text: `${c ? c.appearance.idleMood : 'Ready.'} Prior session saved to memory.`,
+              time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+            },
+          ];
+        });
+        persist();
+        renderBroadcast();
+        renderWindows();
+      }
+      saveMemories();
+      expandedMemoryId = digest.id;
+      memoryFeedbackText = `Saved "${digest.title}"`;
+      renderMemoryPanel();
+      return digest;
+    };
+
+    document.getElementById('stage-save-session-btn')?.addEventListener('click', () => {
+      saveCurrentSessionMemory('', false);
+      openMenuTab('memory');
+    });
+
+    document.getElementById('memory-save-btn')?.addEventListener('click', () => {
+      const titleInput = document.getElementById('memory-title-input');
+      const clearCheck = document.getElementById('memory-clear-toggle');
+      const title = titleInput ? titleInput.value.trim() : '';
+      saveCurrentSessionMemory(title, Boolean(clearCheck && clearCheck.checked));
+      if (titleInput) titleInput.value = '';
+    });
+
+    document.getElementById('memory-export-btn')?.addEventListener('click', () => {
+      const blob = new Blob([JSON.stringify(memories, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'stage-memory.json';
+      a.click();
+      URL.revokeObjectURL(url);
+    });
+
+    document.getElementById('memory-import-input')?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const raw = JSON.parse(await file.text());
+        const arr = Array.isArray(raw) ? raw : [raw];
+        const valid = arr.filter((d) => d && typeof d.id === 'string' && typeof d.title === 'string' && typeof d.summary === 'string');
+        if (!valid.length) throw new Error('No valid memory digests found.');
+        const existing = new Set(memories.map((m) => m.id));
+        memories = [...valid.filter((d) => !existing.has(d.id)), ...memories].slice(0, 30);
+        saveMemories();
+        memoryFeedbackText = `Imported ${valid.length} memory digest(s).`;
+      } catch (err) {
+        memoryFeedbackText = `Import error: ${err.message}`;
+      }
+      renderMemoryPanel();
+      e.target.value = '';
+    });
+
+    document.getElementById('memory-clear-all-btn')?.addEventListener('click', () => {
+      memories = [];
+      expandedMemoryId = null;
+      memoryFeedbackText = 'Cleared all saved memories.';
+      saveMemories();
+      renderMemoryPanel();
     });
 
     document.getElementById('tile-windows-btn')?.addEventListener('click', tileAllWindows);
@@ -1846,6 +2124,7 @@
   // Boot sequence
   loadPersisted();
   loadBlockingState();
+  loadMemories();
   if (windows.length === 0) {
     seedDefaultWindows();
   }

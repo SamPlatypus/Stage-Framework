@@ -2,6 +2,7 @@ import { useEffect, useRef, useState } from 'react';
 import {
   FileCode2,
   GitBranch,
+  History,
   Layers,
   Menu,
   Monitor,
@@ -19,6 +20,12 @@ import {
   createStageEvent,
   runWindowTurn,
 } from './lib/stageEngine';
+import {
+  buildMemoryContextBlock,
+  buildSessionDigest,
+  getLatestMemorySnippet,
+  type StageMemoryDigest,
+} from './lib/stageMemory';
 import { speakWithVoiceProfile, stopAgentSpeech, stopAllSpeech } from './lib/audioBridge';
 import { getTimelineDurationMs, textToVisemeTimeline } from './lib/visemeEngine';
 import type {
@@ -43,6 +50,7 @@ const STORAGE_KEYS = {
   broadcast: 'stage-framework-broadcast-v1',
   services: 'stage-framework-services-v1',
   theme: 'stage-framework-theme-v1',
+  memories: 'stage-framework-memory-v1',
 };
 
 const DEFAULT_SERVICES: LocalServicesConfig = {
@@ -109,6 +117,13 @@ export default function App() {
     () => characters[0]?.id ?? DEFAULT_CHARACTERS[0].id,
   );
 
+  const [memories, setMemories] = useState<StageMemoryDigest[]>(() => {
+    const saved = loadJson<StageMemoryDigest[]>(STORAGE_KEYS.memories, []);
+    return Array.isArray(saved) ? saved : [];
+  });
+
+  const [openMenuRequest, setOpenMenuRequest] = useState<{ tab: 'memory' | 'stage'; nonce: number } | null>(null);
+
   const [isDispatching, setIsDispatching] = useState(false);
   const speakingTimersRef = useRef<Map<string, number>>(new Map());
 
@@ -155,6 +170,14 @@ export default function App() {
       // ignore
     }
   }, [events]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(STORAGE_KEYS.memories, JSON.stringify(memories.slice(0, 30)));
+    } catch {
+      // ignore
+    }
+  }, [memories]);
 
   useEffect(() => {
     try {
@@ -405,15 +428,19 @@ export default function App() {
     }> = [];
 
     // Concurrent execution across isolated agent windows
+    const latestMemory = getLatestMemorySnippet(memories);
     await Promise.allSettled(
       eligibleWindows.map(async (win) => {
         const char = characters.find((c) => c.id === win.characterId)!;
+        const stageMemoryBlock = buildMemoryContextBlock(memories, char.id);
         const result = await runWindowTurn({
           character: char,
           runtime: win,
           recentEvents: baseStream,
           activeBroadcast: effectiveBroadcast,
           inputText: text,
+          stageMemoryBlock,
+          stageMemoryTitle: latestMemory?.title ?? '',
         });
 
         setWindows((prev) =>
@@ -621,6 +648,23 @@ export default function App() {
           </div>
 
           <div className="flex shrink-0 items-center gap-2">
+            {view === 'desktop' && (
+              <button
+                type="button"
+                data-testid="header-memory-btn"
+                onClick={() => setOpenMenuRequest({ tab: 'memory', nonce: Date.now() })}
+                title="Local stage memory digests injected into next sessions"
+                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+              >
+                <History className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+                Memory
+                {memories.filter((m) => m.enabled).length > 0 && (
+                  <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">
+                    ({memories.filter((m) => m.enabled).length})
+                  </span>
+                )}
+              </button>
+            )}
             <button
               type="button"
               onClick={() => setAddModalOpen(true)}
@@ -649,6 +693,36 @@ export default function App() {
               themeMode={theme}
               services={services}
               isDispatching={isDispatching}
+              memories={memories}
+              openMenuRequest={openMenuRequest}
+              onSaveSessionMemory={(title, clearAfterSave) => {
+                const digest = buildSessionDigest({
+                  events,
+                  characters,
+                  activeBroadcast,
+                  title,
+                });
+                setMemories((prev) => [digest, ...prev].slice(0, 30));
+                if (clearAfterSave) {
+                  setEvents([]);
+                  setActiveBroadcast('');
+                }
+                return digest;
+              }}
+              onToggleMemoryEnabled={(id) =>
+                setMemories((prev) =>
+                  prev.map((m) => (m.id === id ? { ...m, enabled: !m.enabled } : m)),
+                )
+              }
+              onDeleteMemory={(id) => setMemories((prev) => prev.filter((m) => m.id !== id))}
+              onImportMemories={(incoming) =>
+                setMemories((prev) => {
+                  const existingIds = new Set(prev.map((m) => m.id));
+                  const fresh = incoming.filter((m) => !existingIds.has(m.id));
+                  return [...fresh, ...prev].slice(0, 30);
+                })
+              }
+              onClearMemories={() => setMemories([])}
               onToggleThemeMode={setTheme}
               onDispatchPrompt={(text, mode, target) => handleDispatchPrompt(text, mode, target)}
               onToggleMute={handleToggleMute}

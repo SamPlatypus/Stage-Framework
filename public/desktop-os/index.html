@@ -38,6 +38,10 @@
               <span class="shortcut-glyph">⇄</span>
               <span class="shortcut-label">MCP Sync</span>
             </button>
+            <button type="button" class="desktop-shortcut" data-action="open-memory">
+              <span class="shortcut-glyph">◷</span>
+              <span class="shortcut-label">Memory</span>
+            </button>
           </div>
         </div>
 
@@ -113,6 +117,7 @@
 
         <nav class="command-tabs" role="tablist" aria-label="Command Center sections">
           <button type="button" role="tab" class="tab-btn active" data-menu-tab="stage">Stage</button>
+          <button type="button" role="tab" class="tab-btn" data-menu-tab="memory" id="command-tab-memory">Memory</button>
           <button type="button" role="tab" class="tab-btn" data-menu-tab="add">Add Bot</button>
           <button type="button" role="tab" class="tab-btn" data-menu-tab="themes">Theme</button>
           <button type="button" role="tab" class="tab-btn" data-menu-tab="models">Models</button>
@@ -144,6 +149,16 @@
 
             <div class="divider"></div>
 
+            <div class="row between center gap-2">
+              <div>
+                <div class="field-label">Session Memory</div>
+                <div id="stage-memory-summary" class="muted" style="font-size:11px">0 active digests</div>
+              </div>
+              <button type="button" id="stage-save-session-btn" class="memory-save-btn">End &amp; Save</button>
+            </div>
+
+            <div class="divider"></div>
+
             <div class="row between center">
               <label class="toggle-row">
                 <input type="checkbox" id="snap-grid-toggle" />
@@ -151,6 +166,45 @@
               </label>
               <button type="button" id="reset-stage-btn" class="danger-btn">Reset Stage</button>
             </div>
+          </div>
+
+          <!-- Stage Memory Tab -->
+          <div class="tab-panel" data-menu-panel="memory">
+            <div class="memory-box">
+              <div class="field-label">Local Stage Memory</div>
+              <p class="muted small" style="margin:0">
+                Save a compact JSON digest of this session so agents recall topics and prior notes alongside .rigforge RAG next launch.
+              </p>
+              <input
+                type="text"
+                id="memory-title-input"
+                class="field-input"
+                placeholder="Session title (optional)…"
+                aria-label="Session memory title"
+              />
+              <div class="row between center gap-2">
+                <label class="toggle-row" style="font-size:11px">
+                  <input type="checkbox" id="memory-clear-toggle" />
+                  <span>Clear chat after saving</span>
+                </label>
+                <button type="button" id="memory-save-btn" class="memory-save-btn">End &amp; Save Session</button>
+              </div>
+              <p id="memory-feedback" class="memory-feedback" role="status" hidden></p>
+            </div>
+
+            <div class="row between center gap-2">
+              <span id="memory-count-label" class="field-label">Saved Digests (0)</span>
+              <div class="row gap-2">
+                <button type="button" id="memory-export-btn" class="mini-btn" disabled>Export</button>
+                <label class="mini-btn" style="cursor:pointer">
+                  Import
+                  <input type="file" id="memory-import-input" accept=".json,application/json" hidden />
+                </label>
+                <button type="button" id="memory-clear-all-btn" class="danger-btn mini-btn" hidden>Clear</button>
+              </div>
+            </div>
+
+            <div id="memory-list" class="memory-list"></div>
           </div>
 
           <!-- Add FriendBot Tab -->

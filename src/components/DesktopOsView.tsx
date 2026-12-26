@@ -58,6 +58,11 @@ import {
   type TurnTakingMode,
 } from '../lib/stageDirecting';
 import { generateLocalLaunchScript } from '../lib/stageEngine';
+import {
+  parseMemoryDigestJson,
+  serializeMemoryDigests,
+  type StageMemoryDigest,
+} from '../lib/stageMemory';
 import type {
   LocalServicesConfig,
   RigForgeCharacter,
@@ -206,6 +211,13 @@ interface DesktopOsViewProps {
   onRestoreDefaults: () => void;
   onClearBroadcast: () => void;
   onNavigateTab: (tab: 'rigforge' | 'mcp' | 'architecture') => void;
+  memories: StageMemoryDigest[];
+  openMenuRequest: { tab: 'memory' | 'stage'; nonce: number } | null;
+  onSaveSessionMemory: (title?: string, clearAfterSave?: boolean) => StageMemoryDigest;
+  onToggleMemoryEnabled: (id: string) => void;
+  onDeleteMemory: (id: string) => void;
+  onImportMemories: (digests: StageMemoryDigest[]) => void;
+  onClearMemories: () => void;
 }
 
 export function DesktopOsView({
@@ -228,12 +240,24 @@ export function DesktopOsView({
   onRestoreDefaults,
   onClearBroadcast,
   onNavigateTab,
+  memories,
+  openMenuRequest,
+  onSaveSessionMemory,
+  onToggleMemoryEnabled,
+  onDeleteMemory,
+  onImportMemories,
+  onClearMemories,
 }: DesktopOsViewProps) {
   const desktopRef = useRef<HTMLDivElement | null>(null);
   const customBgFileRef = useRef<HTMLInputElement | null>(null);
+  const memoryFileRef = useRef<HTMLInputElement | null>(null);
   const zCounterRef = useRef(40);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [menuTab, setMenuTab] = useState<'stage' | 'add' | 'themes' | 'models' | 'servers'>('stage');
+  const [menuTab, setMenuTab] = useState<'stage' | 'memory' | 'add' | 'themes' | 'models' | 'servers'>('stage');
+  const [memoryTitleDraft, setMemoryTitleDraft] = useState('');
+  const [clearAfterMemorySave, setClearAfterMemorySave] = useState(false);
+  const [expandedMemoryId, setExpandedMemoryId] = useState<string | null>(null);
+  const [memoryFeedback, setMemoryFeedback] = useState('');
   const [broadcastDraft, setBroadcastDraft] = useState('');
   const [focusedId, setFocusedId] = useState<string | null>(() => windows[0]?.windowId ?? null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -243,6 +267,13 @@ export function DesktopOsView({
   const [clock, setClock] = useState(() =>
     new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
   );
+
+  useEffect(() => {
+    if (!openMenuRequest) return;
+    setMenuOpen(true);
+    setMenuTab(openMenuRequest.tab);
+    setMemoryFeedback('');
+  }, [openMenuRequest]);
   const [probeRows, setProbeRows] = useState<Array<{ label: string; detail: string; ok: boolean }>>([]);
   const [probing, setProbing] = useState(false);
 
@@ -1962,7 +1993,7 @@ export function DesktopOsView({
             data-command-menu
             role="dialog"
             aria-label="Command Center Menu"
-            className="fixed bottom-12 left-3 z-[950] flex max-h-[calc(100vh-8rem)] w-[min(430px,calc(100vw-24px))] flex-col overflow-hidden rounded-xl border border-slate-300 bg-white/95 shadow-2xl backdrop-blur-xl lg:left-[248px] dark:border-slate-700 dark:bg-[#131A24]/95"
+            className="fixed bottom-12 left-3 z-[950] flex max-h-[calc(100vh-8rem)] w-[min(460px,calc(100vw-24px))] flex-col overflow-hidden rounded-xl border border-slate-300 bg-white/95 shadow-2xl backdrop-blur-xl lg:left-[248px] dark:border-slate-700 dark:bg-[#131A24]/95"
           >
             <div className="flex items-center justify-between border-b border-slate-200 bg-slate-100/90 px-4 py-3 dark:border-slate-800 dark:bg-slate-900/90">
               <div>
@@ -1985,6 +2016,7 @@ export function DesktopOsView({
               {(
                 [
                   { id: 'stage', label: 'Stage' },
+                  { id: 'memory', label: memories.length > 0 ? `Memory (${memories.length})` : 'Memory' },
                   { id: 'add', label: 'Add Bot' },
                   { id: 'themes', label: 'Theme' },
                   { id: 'models', label: 'Models' },
@@ -1994,8 +2026,9 @@ export function DesktopOsView({
                 <button
                   key={t.id}
                   type="button"
+                  data-testid={`command-tab-${t.id}`}
                   onClick={() => setMenuTab(t.id)}
-                  className={`whitespace-nowrap border-b-2 px-3 py-2 text-xs font-semibold transition-colors ${
+                  className={`whitespace-nowrap border-b-2 px-2.5 py-2 text-xs font-semibold transition-colors ${
                     menuTab === t.id
                       ? 'border-blue-500 text-slate-900 dark:text-white'
                       : 'border-transparent text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
@@ -2059,6 +2092,28 @@ export function DesktopOsView({
                     </div>
                   </div>
 
+                  <div className="flex flex-wrap items-center justify-between gap-2 border-t border-slate-200 pt-3 dark:border-slate-800">
+                    <div>
+                      <p className="font-semibold text-slate-700 dark:text-slate-200">Session Memory</p>
+                      <p className="text-[11px] text-slate-500 dark:text-slate-400">
+                        {memories.filter((m) => m.enabled).length} active digest{memories.filter((m) => m.enabled).length === 1 ? '' : 's'} injected on next turn
+                      </p>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        const saved = onSaveSessionMemory();
+                        setMemoryFeedback(`Saved "${saved.title}"`);
+                        setExpandedMemoryId(saved.id);
+                        setMenuTab('memory');
+                      }}
+                      className="inline-flex items-center gap-1.5 rounded-lg border border-emerald-500/50 bg-emerald-500/10 px-2.5 py-1.5 font-semibold text-emerald-700 hover:bg-emerald-500/20 dark:text-emerald-300"
+                    >
+                      <Save className="h-3.5 w-3.5" />
+                      End & Save
+                    </button>
+                  </div>
+
                   <div className="flex items-center justify-between border-t border-slate-200 pt-3 dark:border-slate-800">
                     <label className="inline-flex cursor-pointer items-center gap-2">
                       <input
@@ -2078,6 +2133,202 @@ export function DesktopOsView({
                     </a>
                   </div>
                 </>
+              )}
+
+              {menuTab === 'memory' && (
+                <div className="space-y-3" data-testid="memory-panel">
+                  <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-900/60">
+                    <p className="font-semibold text-slate-800 dark:text-slate-100">
+                      Local Stage Memory
+                    </p>
+                    <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                      Save a compact JSON digest of this session so agents recall topics and their prior notes alongside .rigforge RAG next launch.
+                    </p>
+                    <input
+                      type="text"
+                      value={memoryTitleDraft}
+                      onChange={(e) => setMemoryTitleDraft(e.target.value)}
+                      placeholder="Session title (optional)…"
+                      aria-label="Session memory title"
+                      className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
+                    />
+                    <div className="flex flex-wrap items-center justify-between gap-2">
+                      <label className="inline-flex cursor-pointer items-center gap-1.5 text-[11px] text-slate-600 dark:text-slate-300">
+                        <input
+                          type="checkbox"
+                          checked={clearAfterMemorySave}
+                          onChange={(e) => setClearAfterMemorySave(e.target.checked)}
+                        />
+                        Clear stream after saving
+                      </label>
+                      <button
+                        type="button"
+                        data-testid="memory-save-btn"
+                        onClick={() => {
+                          const saved = onSaveSessionMemory(memoryTitleDraft, clearAfterMemorySave);
+                          setMemoryTitleDraft('');
+                          setExpandedMemoryId(saved.id);
+                          setMemoryFeedback(`Saved "${saved.title}"`);
+                        }}
+                        className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500"
+                      >
+                        <Save className="h-3.5 w-3.5" />
+                        End & Save Session
+                      </button>
+                    </div>
+                    {memoryFeedback && (
+                      <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400" role="status">
+                        {memoryFeedback}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      Saved Digests ({memories.length})
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        disabled={memories.length === 0}
+                        onClick={() => {
+                          const blob = new Blob([serializeMemoryDigests(memories)], {
+                            type: 'application/json',
+                          });
+                          const url = URL.createObjectURL(blob);
+                          const a = document.createElement('a');
+                          a.href = url;
+                          a.download = 'stage-memory.json';
+                          a.click();
+                          URL.revokeObjectURL(url);
+                        }}
+                        className="inline-flex items-center gap-1 rounded border border-slate-300 px-2 py-1 text-[11px] font-medium disabled:opacity-40 dark:border-slate-700"
+                      >
+                        <Download className="h-3 w-3" />
+                        Export
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => memoryFileRef.current?.click()}
+                        className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium dark:border-slate-700"
+                      >
+                        Import
+                      </button>
+                      <input
+                        ref={memoryFileRef}
+                        type="file"
+                        accept=".json,application/json"
+                        hidden
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          try {
+                            const incoming = parseMemoryDigestJson(await file.text());
+                            onImportMemories(incoming);
+                            setMemoryFeedback(`Imported ${incoming.length} memory digest(s).`);
+                          } catch (err) {
+                            setMemoryFeedback(
+                              err instanceof Error ? err.message : 'Invalid memory JSON file.',
+                            );
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                      {memories.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            onClearMemories();
+                            setMemoryFeedback('Cleared all saved memories.');
+                          }}
+                          className="rounded border border-rose-500/40 px-2 py-1 text-[11px] font-medium text-rose-500 hover:bg-rose-500/10"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {memories.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-[11px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                      No saved stage memories yet. Click End &amp; Save Session after a run.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {memories.map((mem) => {
+                        const expanded = expandedMemoryId === mem.id;
+                        return (
+                          <div
+                            key={mem.id}
+                            data-testid="memory-item"
+                            className={`rounded-lg border p-2.5 transition-colors ${
+                              mem.enabled
+                                ? 'border-emerald-500/40 bg-emerald-500/5'
+                                : 'border-slate-200 bg-slate-50/40 opacity-70 dark:border-slate-800 dark:bg-slate-900/40'
+                            }`}
+                          >
+                            <div className="flex items-start justify-between gap-2">
+                              <button
+                                type="button"
+                                onClick={() => setExpandedMemoryId(expanded ? null : mem.id)}
+                                className="min-w-0 flex-1 text-left"
+                              >
+                                <p className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                                  {mem.title}
+                                </p>
+                                <p className="mt-0.5 font-mono text-[10px] text-slate-500">
+                                  {mem.createdAt.slice(0, 10)} · {mem.eventCount} events · {mem.cast.length} agents
+                                </p>
+                              </button>
+                              <div className="flex shrink-0 items-center gap-1">
+                                <button
+                                  type="button"
+                                  aria-pressed={mem.enabled}
+                                  onClick={() => onToggleMemoryEnabled(mem.id)}
+                                  className={`rounded border px-1.5 py-0.5 text-[10px] font-semibold ${
+                                    mem.enabled
+                                      ? 'border-emerald-500/60 bg-emerald-500/15 text-emerald-700 dark:text-emerald-300'
+                                      : 'border-slate-300 text-slate-500 dark:border-slate-700 dark:text-slate-400'
+                                  }`}
+                                >
+                                  {mem.enabled ? 'Active' : 'Off'}
+                                </button>
+                                <button
+                                  type="button"
+                                  aria-label={`Delete memory ${mem.title}`}
+                                  onClick={() => onDeleteMemory(mem.id)}
+                                  className="rounded p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-500"
+                                >
+                                  <Trash2 className="h-3.5 w-3.5" />
+                                </button>
+                              </div>
+                            </div>
+                            <p className="mt-1.5 text-[11px] leading-relaxed text-slate-600 dark:text-slate-300">
+                              {mem.summary}
+                            </p>
+                            {expanded && (
+                              <div className="mt-2 space-y-1.5 border-t border-slate-200 pt-2 text-[11px] dark:border-slate-800">
+                                {mem.topics.length > 0 && (
+                                  <p className="font-mono text-[10px] text-slate-500">
+                                    Topics: {mem.topics.join(' · ')}
+                                  </p>
+                                )}
+                                {mem.cast.map((c) => (
+                                  <p key={c.characterId} className="text-slate-600 dark:text-slate-300">
+                                    <span className="font-semibold text-slate-800 dark:text-slate-100">
+                                      {c.name}:
+                                    </span>{' '}
+                                    {c.lastUtterance}
+                                  </p>
+                                ))}
+                              </div>
+                            )}
+                          </div>
+                        );
+                      })}
+                    </div>
+                  )}
+                </div>
               )}
 
               {menuTab === 'add' && (

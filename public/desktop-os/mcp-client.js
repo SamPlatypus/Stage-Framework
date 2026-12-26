@@ -22,21 +22,22 @@
       .slice(0, 2);
   }
 
-  function simulateReply(character, prompt, ragHits, broadcast) {
+  function simulateReply(character, prompt, ragHits, broadcast, memoryTitle) {
     const first = ragHits[0] ? ragHits[0].entry : null;
     const ref = first ? `From "${first.title}": ${first.content}` : '';
     const cue = broadcast ? ` (Director cue active: "${broadcast}")` : '';
+    const mem = memoryTitle ? ` Recalling prior session "${memoryTitle}".` : '';
 
     if (character.role === 'director') {
-      return `Stage cue for "${prompt}": keep each FriendBot inside its own lane. ${ref || 'Emit one-way updates to the stream before deciding.'}${cue}`;
+      return `Stage cue for "${prompt}": keep each FriendBot inside its own lane. ${ref || 'Emit one-way updates to the stream before deciding.'}${cue}${mem}`;
     }
     if (character.tone && character.tone.responseStyle === 'warm-archivist') {
-      return `${ref || `Logging "${prompt}" carefully as a fresh field record.`} Let us verify quiet context details before moving forward.${cue}`;
+      return `${ref || `Logging "${prompt}" carefully as a fresh field record.`} Let us verify quiet context details before moving forward.${cue}${mem}`;
     }
     if (character.tone && character.tone.responseStyle === 'pragmatic-builder') {
-      return `[${character.model.modelClass}] ${ref || `Verify local loopback endpoints and schema validity for "${prompt}".`}${cue}`;
+      return `[${character.model.modelClass}] ${ref || `Verify local loopback endpoints and schema validity for "${prompt}".`}${cue}${mem}`;
     }
-    return `Quick angle: ${ref || `Test the smallest reversible version of "${prompt}" first!`} Keeps us nimble.`;
+    return `Quick angle: ${ref || `Test the smallest reversible version of "${prompt}" first!`} Keeps us nimble.${mem}`;
   }
 
   async function jsonRpc(endpoint, method, params) {
@@ -72,9 +73,13 @@
     }
   }
 
-  async function runInference({ character, prompt, broadcast }) {
+  async function runInference({ character, prompt, broadcast, memoryBlock, memoryTitle }) {
     const started = performance.now();
     const ragHits = searchRag(character.knowledgeBase, `${broadcast || ''} ${prompt}`);
+    const systemParts = [character.systemPrompt];
+    if (memoryBlock) {
+      systemParts.push(`Stage Memory (previous sessions):\n${memoryBlock}`);
+    }
 
     if (character.model.engine === 'llama.cpp') {
       try {
@@ -87,7 +92,7 @@
             temperature: character.model.temperature,
             maxTokens: character.model.maxTokens,
             messages: [
-              { role: 'system', content: character.systemPrompt },
+              { role: 'system', content: systemParts.join('\n\n') },
               ...(broadcast ? [{ role: 'user', content: `Director cue: ${broadcast}` }] : []),
               { role: 'user', content: prompt },
             ],
@@ -111,7 +116,7 @@
     }
 
     await new Promise((r) => setTimeout(r, 120 + Math.floor(Math.random() * 140)));
-    const text = simulateReply(character, prompt, ragHits, broadcast);
+    const text = simulateReply(character, prompt, ragHits, broadcast, memoryTitle);
     return {
       text,
       backend: 'local-sim',
