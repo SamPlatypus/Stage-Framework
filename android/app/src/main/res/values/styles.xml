@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <style name="Theme.StageFramework" parent="Theme.AppCompat.DayNight.NoActionBar">
+        <item name="android:windowBackground">@color/stage_bg</item>
+        <item name="android:statusBarColor">@color/stage_bg</item>
+        <item name="android:navigationBarColor">@color/stage_bg</item>
+        <item name="colorPrimary">@color/stage_accent</item>
+        <item name="colorPrimaryDark">@color/stage_accent_dark</item>
+        <item name="colorAccent">@color/stage_accent</item>
+    </style>
+</resources>
