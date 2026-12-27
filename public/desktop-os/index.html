@@ -175,23 +175,35 @@
       >
         <div class="private-head">
           <div style="min-width:0">
-            <div class="private-title">Private Crew</div>
-            <div id="private-subtitle" class="private-sub">Isolated scratchpad · 0 bots</div>
+            <div class="private-title">Private Crew Stage</div>
+            <div id="private-subtitle" class="private-sub">Isolated live avatars · 0 bots</div>
           </div>
           <button type="button" id="private-bus-mute-btn" class="private-bus-btn" aria-pressed="false">Bus On</button>
         </div>
-        <div id="private-broadcast-banner" class="private-broadcast-banner" hidden>
-          <span id="private-broadcast-text" class="private-broadcast-text"></span>
-          <button type="button" id="private-broadcast-clear" class="icon-btn" aria-label="Clear private cue">✕</button>
-        </div>
         <div class="private-bots-section">
-          <div id="private-bots-strip" class="private-bots-strip"></div>
           <div class="private-mount-row">
             <select id="private-mount-select" class="field-input" aria-label="Choose bot for Private Crew"></select>
             <button type="button" id="private-mount-btn" class="private-add-btn">Add Bot</button>
           </div>
         </div>
-        <div id="private-events-list" class="private-events-list"></div>
+        <div id="private-broadcast-banner" class="private-broadcast-banner" hidden>
+          <span id="private-broadcast-text" class="private-broadcast-text"></span>
+          <button type="button" id="private-broadcast-clear" class="icon-btn" aria-label="Clear private cue">✕</button>
+        </div>
+        <div id="private-avatars-stage" class="private-avatars-stage" role="region" aria-label="Private Crew live character avatars"></div>
+        <div class="private-transcript-wrap">
+          <button
+            type="button"
+            id="private-transcript-toggle"
+            class="private-transcript-toggle"
+            aria-expanded="false"
+            aria-controls="private-events-list"
+          >
+            <span id="private-transcript-preview" class="private-transcript-preview"><strong>Chat (0)</strong> <span>Private scratchpad — isolated from Main Stage &amp; WebM</span></span>
+            <span id="private-transcript-caret" aria-hidden="true">▲</span>
+          </button>
+          <div id="private-events-list" class="private-events-list" hidden></div>
+        </div>
         <form id="private-composer-form" class="private-composer">
           <div class="private-composer-row">
             <select id="private-target-select" class="private-target-select" aria-label="Private Crew target">

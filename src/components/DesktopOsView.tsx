@@ -2375,6 +2375,7 @@ export function DesktopOsView({
                           isPinnedSpotlight={pinnedSpotlightId === win.windowId}
                           isFocused={focusedId === win.windowId}
                           onFocus={() => bringToFront(win.windowId)}
+                          onMoveToPrivate={() => onMoveWindowToRoom(win.windowId, 'private')}
                           onToggleSpotlight={() => {
                             const nextId = pinnedSpotlightId === win.windowId ? null : win.windowId;
                             setPinnedSpotlightId(nextId);
@@ -3631,7 +3632,18 @@ export function DesktopOsView({
             onToggleBusMute={() => setPrivateBusMuted((m) => !m)}
             onClearPrivateBroadcast={onClearPrivateBroadcast}
             onDispatchPrivate={async (text, mode, target) => {
-              await onDispatchPrompt(text, mode, target, 'private');
+              const replies = await onDispatchPrompt(text, mode, target, 'private');
+              if (!privateBusMuted && replies.length > 0) {
+                replies.forEach((reply) => {
+                  const win = privateWindows.find((w) => w.windowId === reply.windowId);
+                  if (!win || !win.muted) {
+                    void onSpeak(reply.windowId, reply.text, true);
+                  }
+                });
+              }
+            }}
+            onSpeakWindow={(winId, text) => {
+              void onSpeak(winId, text, true);
             }}
             onPromoteToStage={(winId) => onMoveWindowToRoom(winId, 'stage')}
             onToggleWindowMute={onToggleMute}

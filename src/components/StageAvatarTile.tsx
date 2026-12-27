@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useState, type PointerEvent as ReactPointerEvent } from 'react';
-import { Focus, MessageSquare, Volume2, VolumeX } from 'lucide-react';
+import { ArrowLeftToLine, ArrowRightToLine, Focus, MessageSquare, Volume2, VolumeX, X } from 'lucide-react';
 import {
   DEFAULT_VISEME_MAP,
   getActiveVisemeAt,
@@ -20,6 +20,8 @@ interface StageAvatarTileProps {
   character: RigForgeCharacter;
   latestSpeechText: string;
   bounds: { x: number; y: number; w: number; h: number; z: number };
+  layout?: 'absolute' | 'grid';
+  testIdPrefix?: string;
   spatialMix?: SpatialMix;
   spatialEnabled?: boolean;
   isDucked?: boolean;
@@ -29,8 +31,11 @@ interface StageAvatarTileProps {
   isFocused: boolean;
   onFocus: () => void;
   onToggleSpotlight?: () => void;
-  onStartDrag: (e: ReactPointerEvent<HTMLDivElement>) => void;
-  onStartResize: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  onMoveToPrivate?: () => void;
+  onPromoteToStage?: () => void;
+  onClose?: () => void;
+  onStartDrag?: (e: ReactPointerEvent<HTMLDivElement>) => void;
+  onStartResize?: (e: ReactPointerEvent<HTMLDivElement>) => void;
   onToggleMute: () => void;
   onSpeakSample: () => void;
 }
@@ -40,6 +45,8 @@ export function StageAvatarTile({
   character,
   latestSpeechText,
   bounds,
+  layout = 'absolute',
+  testIdPrefix = 'stage-tile',
   spatialMix,
   spatialEnabled = true,
   isDucked = false,
@@ -49,6 +56,9 @@ export function StageAvatarTile({
   isFocused,
   onFocus,
   onToggleSpotlight,
+  onMoveToPrivate,
+  onPromoteToStage,
+  onClose,
   onStartDrag,
   onStartResize,
   onToggleMute,
@@ -120,8 +130,9 @@ export function StageAvatarTile({
   const tailIdleClass =
     skeleton.tailStyle !== 'none' && idleKind === 'tail-flick' ? 'anim-idle-tail-flick' : '';
 
-  const isCompactWidth = bounds.w < 275;
-  const isCompactHeight = bounds.h < 215;
+  const isGrid = layout === 'grid';
+  const isCompactWidth = isGrid ? bounds.w < 260 : bounds.w < 275;
+  const isCompactHeight = isGrid ? bounds.h < 220 : bounds.h < 215;
 
   const computedOpacity =
     cameraState === 'dimmed' ? 0.42 : isDucked ? 0.76 : 1;
@@ -134,7 +145,7 @@ export function StageAvatarTile({
 
   return (
     <section
-      data-testid={`stage-tile-${character.id}`}
+      data-testid={`${testIdPrefix}-${character.id}`}
       data-speaking={speakingActive ? 'true' : 'false'}
       data-viseme={activeViseme.code}
       data-pan={spatialMix ? String(spatialMix.pan) : '0'}
@@ -142,14 +153,23 @@ export function StageAvatarTile({
       data-ducked={isDucked ? 'true' : 'false'}
       data-queue-pos={String(queuePosition)}
       data-camera={cameraState}
-      aria-label={`${character.name} stage tile`}
+      data-idle={idleKind}
+      aria-label={`${character.name} ${isGrid ? 'private crew' : 'stage'} tile`}
       onPointerDown={onFocus}
-      className="group flex flex-col overflow-hidden rounded-2xl border bg-[#0E131B] text-slate-100 transition-all duration-200 max-md:!static max-md:!h-[300px] max-md:!w-full md:absolute"
+      className={`group flex flex-col overflow-hidden rounded-2xl border bg-[#0E131B] text-slate-100 transition-all duration-200 ${
+        isGrid
+          ? 'relative h-full min-h-[220px] w-full'
+          : 'max-md:!static max-md:!h-[300px] max-md:!w-full md:absolute'
+      }`}
       style={{
-        left: `${bounds.x}px`,
-        top: `${bounds.y}px`,
-        width: `${bounds.w}px`,
-        height: `${bounds.h}px`,
+        ...(isGrid
+          ? undefined
+          : {
+              left: `${bounds.x}px`,
+              top: `${bounds.y}px`,
+              width: `${bounds.w}px`,
+              height: `${bounds.h}px`,
+            }),
         zIndex: cameraState === 'spotlight' ? bounds.z + 40 : bounds.z,
         background: habitat.backgroundCss,
         opacity: computedOpacity,
@@ -171,10 +191,12 @@ export function StageAvatarTile({
               : `0 10px 34px rgba(0,0,0,0.45), 0 0 18px ${habitat.accentHex}20`,
       }}
     >
-      {/* Draggable Invisible/Subtle Header */}
+      {/* Draggable / Subtle Header */}
       <div
         onPointerDown={onStartDrag}
-        className="flex h-8 shrink-0 cursor-move select-none items-center justify-between gap-1.5 px-3 pt-1.5 text-[11px] text-slate-300/90"
+        className={`flex h-8 shrink-0 select-none items-center justify-between gap-1.5 px-3 pt-1.5 text-[11px] text-slate-300/90 ${
+          onStartDrag ? 'cursor-move' : ''
+        }`}
       >
         <span className="min-w-0 truncate font-mono text-[10px] tracking-wide text-slate-300/80">
           {habitat.label}
@@ -196,6 +218,36 @@ export function StageAvatarTile({
                     ? ''
                     : idleKind}
           </span>
+          {onMoveToPrivate && (
+            <button
+              type="button"
+              data-testid={`stage-move-to-private-${character.name.toLowerCase()}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onMoveToPrivate();
+              }}
+              aria-label={`Move ${character.name} to Private Crew`}
+              title={`Move ${character.name} to Private Crew`}
+              className="flex h-5 w-5 items-center justify-center rounded text-amber-400 transition-colors hover:bg-amber-500/20 hover:text-amber-200"
+            >
+              <ArrowRightToLine className="h-3 w-3" aria-hidden="true" />
+            </button>
+          )}
+          {onPromoteToStage && (
+            <button
+              type="button"
+              data-testid={`promote-to-stage-${character.name.toLowerCase()}`}
+              onClick={(e) => {
+                e.stopPropagation();
+                onPromoteToStage();
+              }}
+              aria-label={`Promote ${character.name} to Main Stage`}
+              title={`Promote ${character.name} to Main Stage`}
+              className="flex h-5 w-5 items-center justify-center rounded text-amber-400 transition-colors hover:bg-amber-500/20 hover:text-amber-200"
+            >
+              <ArrowLeftToLine className="h-3 w-3" aria-hidden="true" />
+            </button>
+          )}
           {onToggleSpotlight && (
             <button
               type="button"
@@ -213,6 +265,20 @@ export function StageAvatarTile({
               }`}
             >
               <Focus className="h-3 w-3" aria-hidden="true" />
+            </button>
+          )}
+          {onClose && (
+            <button
+              type="button"
+              onClick={(e) => {
+                e.stopPropagation();
+                onClose();
+              }}
+              aria-label={`Close ${character.name}`}
+              title={`Close ${character.name}`}
+              className="flex h-5 w-5 items-center justify-center rounded text-slate-400 transition-colors hover:bg-rose-500/20 hover:text-rose-300"
+            >
+              <X className="h-3 w-3" aria-hidden="true" />
             </button>
           )}
         </div>
@@ -355,15 +421,17 @@ export function StageAvatarTile({
       </div>
 
       {/* Resize Handle */}
-      <div
-        onPointerDown={onStartResize}
-        aria-hidden="true"
-        className="absolute bottom-0 right-0 hidden h-3.5 w-3.5 cursor-nwse-resize md:block"
-        style={{
-          background:
-            'linear-gradient(135deg, transparent 52%, rgba(226,232,240,0.45) 52%, rgba(226,232,240,0.45) 66%, transparent 66%, transparent 80%, rgba(226,232,240,0.45) 80%)',
-        }}
-      />
+      {!isGrid && onStartResize && (
+        <div
+          onPointerDown={onStartResize}
+          aria-hidden="true"
+          className="absolute bottom-0 right-0 hidden h-3.5 w-3.5 cursor-nwse-resize md:block"
+          style={{
+            background:
+              'linear-gradient(135deg, transparent 52%, rgba(226,232,240,0.45) 52%, rgba(226,232,240,0.45) 66%, transparent 66%, transparent 80%, rgba(226,232,240,0.45) 80%)',
+          }}
+        />
+      )}
     </section>
   );
 }

@@ -390,12 +390,12 @@ export default function App() {
 
   const handleSpeakAll = (spatialByWindow?: Record<string, { pan: number; gain: number }>) => {
     windows.forEach((win) => {
-      if (win.muted) return;
+      if ((win.roomId === 'private' ? 'private' : 'stage') !== 'stage' || win.muted) return;
       const char = characters.find((c) => c.id === win.characterId);
       if (!char) return;
       const latest = [...events]
         .reverse()
-        .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
+        .find((ev) => (ev.roomId === 'private' ? 'private' : 'stage') === 'stage' && ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
       const line = latest?.text || char.appearance.idleMood || `${char.name} standing by.`;
       void handleSpeak(win.windowId, line, true, spatialByWindow?.[win.windowId]);
     });

@@ -13,6 +13,7 @@
   let splitRatio = 0.65;
   let stageBusMuted = false;
   let privateBusMuted = false;
+  let privateTranscriptOpen = false;
   let webmMode = 'canvas';
   let isRecordingWebm = false;
   let webmRecorder = null;
@@ -632,13 +633,16 @@
     const busBtn = document.getElementById('private-bus-mute-btn');
     const banner = document.getElementById('private-broadcast-banner');
     const bannerText = document.getElementById('private-broadcast-text');
-    const strip = document.getElementById('private-bots-strip');
+    const stageEl = document.getElementById('private-avatars-stage');
     const mountSel = document.getElementById('private-mount-select');
     const targetSel = document.getElementById('private-target-select');
     const eventsEl = document.getElementById('private-events-list');
+    const toggleBtn = document.getElementById('private-transcript-toggle');
+    const previewEl = document.getElementById('private-transcript-preview');
+    const caretEl = document.getElementById('private-transcript-caret');
 
     const pWins = getPrivateWindows();
-    if (sub) sub.textContent = `Isolated scratchpad · ${pWins.length} bot${pWins.length === 1 ? '' : 's'}`;
+    if (sub) sub.textContent = `Isolated live avatars · ${pWins.length} bot${pWins.length === 1 ? '' : 's'}`;
     if (busBtn) {
       busBtn.classList.toggle('muted', privateBusMuted);
       busBtn.setAttribute('aria-pressed', String(privateBusMuted));
@@ -668,55 +672,134 @@
           .join('');
       targetSel.value = [...targetSel.options].some((o) => o.value === prev) ? prev : 'all';
     }
-    if (strip) {
+    if (stageEl) {
+      stageEl.innerHTML = '';
       if (!pWins.length) {
-        strip.innerHTML = '<span class="muted" style="font-size:10.5px">No bots backstage yet. Move one from Main Stage or add below.</span>';
+        stageEl.innerHTML =
+          '<div class="private-empty-stage"><strong>No avatars backstage yet</strong><p>Move a character from Main Stage or pick a .rigforge bot above to load their live animated window here.</p></div>';
       } else {
-        strip.innerHTML = pWins
-          .map((w) => {
-            const c = findChar(w.characterId);
-            if (!c) return '';
-            return `
-              <span class="private-bot-chip" data-private-chip="${escapeHtml(c.name.toLowerCase())}">
-                <img src="${escapeHtml(c.appearance.avatarUrl || '')}" alt="${escapeHtml(c.name)}" onerror="this.style.display='none'" />
-                <strong>${escapeHtml(c.name)}</strong>
-                <button type="button" class="private-chip-btn" data-p-mute="${escapeHtml(w.windowId)}" aria-label="${w.muted ? 'Unmute' : 'Mute'} ${escapeHtml(c.name)}">${w.muted ? '🔇' : '🔊'}</button>
-                <button type="button" class="private-chip-btn promote" data-p-promote="${escapeHtml(w.windowId)}" title="Promote ${escapeHtml(c.name)} to Main Stage" aria-label="Promote ${escapeHtml(c.name)} to Main Stage">←</button>
-                <button type="button" class="private-chip-btn" data-p-close="${escapeHtml(w.windowId)}" aria-label="Close ${escapeHtml(c.name)}">✕</button>
+        pWins.forEach((w) => {
+          const c = findChar(w.characterId);
+          if (!c) return;
+          const app = c.appearance || {};
+          const habitat = app.habitat || {
+            label: 'Backstage',
+            accentHex: app.accentColor || '#f59e0b',
+            backgroundCss: 'radial-gradient(circle at 50% 25%, rgba(245,158,11,0.18), transparent 60%), #11161d',
+          };
+          const idle = app.idleAnimation || 'breathing';
+          const bodyIdle = idle === 'head-tilt' ? 'idle-head-tilt' : 'idle-breathing';
+          const speaking = !w.muted && speakingState.has(w.windowId);
+          const latestAgentMsg = [...w.messages].reverse().find((m) => m.role === 'agent');
+          const speechSample = (latestAgentMsg && latestAgentMsg.text) || app.idleMood || `${c.name} ready.`;
+
+          const earHtml =
+            app.earStyle === 'antenna'
+              ? `<div class="stage-ears ${idle === 'ear-twitch' ? 'idle-ear-twitch' : ''}"><span style="display:block;width:2px;height:18px;background:${escapeHtml(habitat.accentHex)}"></span><span style="display:block;width:2px;height:22px;background:${escapeHtml(habitat.accentHex)}"></span></div>`
+              : app.earStyle === 'bot-fin'
+                ? `<div class="stage-ears ${idle === 'ear-twitch' ? 'idle-ear-twitch' : ''}"><span style="display:block;width:12px;height:14px;border-radius:8px 8px 0 0;border:1px solid ${escapeHtml(habitat.accentHex)};border-bottom:none;background:${escapeHtml(habitat.accentHex)}33"></span><span style="display:block;width:12px;height:14px;border-radius:8px 8px 0 0;border:1px solid ${escapeHtml(habitat.accentHex)};border-bottom:none;background:${escapeHtml(habitat.accentHex)}33"></span></div>`
+                : '';
+
+          const tailHtml =
+            app.tailStyle === 'cable'
+              ? `<svg class="stage-tail ${idle === 'tail-flick' ? 'idle-tail-flick' : ''}" viewBox="0 0 64 40" aria-hidden="true"><path d="M2 24 C20 6, 38 36, 58 14" fill="none" stroke="${escapeHtml(habitat.accentHex)}" stroke-width="2.5" stroke-linecap="round"/></svg>`
+              : app.tailStyle === 'pointer'
+                ? `<svg class="stage-tail ${idle === 'tail-flick' ? 'idle-tail-flick' : ''}" viewBox="0 0 64 40" aria-hidden="true"><path d="M2 20 Q28 4 56 18 Q36 28 2 20 Z" fill="${escapeHtml(habitat.accentHex)}88" stroke="${escapeHtml(habitat.accentHex)}" stroke-width="1.5"/></svg>`
+                : '';
+
+          const tile = document.createElement('section');
+          tile.className = 'stage-tile private-avatar-tile';
+          tile.dataset.stageWin = w.windowId;
+          tile.dataset.privateTile = c.name.toLowerCase();
+          tile.dataset.idle = idle;
+          tile.dataset.speaking = speaking ? 'true' : 'false';
+          tile.dataset.viseme = 'REST';
+          tile.setAttribute('aria-label', `${c.name} private crew tile`);
+          tile.style.background = habitat.backgroundCss;
+          tile.style.setProperty('--tile-accent', habitat.accentHex);
+          tile.style.borderColor = speaking ? habitat.accentHex : `${habitat.accentHex}77`;
+          tile.style.boxShadow = speaking
+            ? `0 0 0 1px ${habitat.accentHex}, 0 0 26px ${habitat.accentHex}55`
+            : `0 10px 28px rgba(0,0,0,0.45), 0 0 14px ${habitat.accentHex}22`;
+
+          tile.innerHTML = `
+            <div class="stage-tile-header">
+              <span>${escapeHtml(habitat.label)}</span>
+              <span class="stage-tile-header-right">
+                <span data-stage-status>${speaking ? 'Speaking' : escapeHtml(idle)}</span>
+                <button type="button" class="stage-spot-btn promote" data-p-promote="${escapeHtml(w.windowId)}" title="Promote ${escapeHtml(c.name)} to Main Stage" aria-label="Promote ${escapeHtml(c.name)} to Main Stage">←</button>
+                <button type="button" class="stage-spot-btn close" data-p-close="${escapeHtml(w.windowId)}" title="Close ${escapeHtml(c.name)}" aria-label="Close ${escapeHtml(c.name)}">✕</button>
               </span>
-            `;
-          })
-          .join('');
-        strip.querySelectorAll('[data-p-mute]').forEach((b) => {
-          b.addEventListener('click', () => {
-            const w = windows.find((item) => item.windowId === b.getAttribute('data-p-mute'));
-            if (!w) return;
+            </div>
+            <div class="stage-tile-body">
+              <div class="stage-avatar-rig ${bodyIdle}">
+                ${tailHtml}
+                ${earHtml}
+                <div class="stage-portrait-ring">
+                  <img src="${escapeHtml(app.avatarUrl || '')}" alt="${escapeHtml(c.name)} live avatar" />
+                </div>
+                <div class="stage-viseme-pill" aria-hidden="true">
+                  <svg viewBox="0 0 40 20" width="34" height="16">
+                    <ellipse cx="20" cy="10" rx="8.5" ry="1.4" fill="${speaking ? escapeHtml(habitat.accentHex) : '#64748b'}" />
+                  </svg>
+                </div>
+              </div>
+            </div>
+            <div class="stage-tile-footer">
+              <div style="min-width:0">
+                <p class="stage-tile-name">${escapeHtml(c.name)}</p>
+                <p class="stage-tile-sub">${escapeHtml(c.role === 'director' ? 'Director' : 'FriendBot')} · ${escapeHtml(c.model.modelClass)}</p>
+              </div>
+              <div class="stage-tile-actions">
+                <button type="button" class="mini-btn" data-p-speak="${escapeHtml(w.windowId)}" ${w.muted ? 'disabled' : ''}>Speak</button>
+                <button type="button" class="mini-btn" data-p-mute="${escapeHtml(w.windowId)}" aria-label="${w.muted ? 'Unmute' : 'Mute'} ${escapeHtml(c.name)}">${w.muted ? 'Muted' : 'Mute'}</button>
+              </div>
+            </div>
+          `;
+
+          tile.querySelector('[data-p-speak]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (!privateBusMuted && !w.muted) startAgentSpeech(w, c, speechSample);
+          });
+          tile.querySelector('[data-p-mute]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
             w.muted = !w.muted;
+            if (w.muted) stopAgentSpeech(w.windowId);
             persist();
             renderPrivateCrew();
           });
-        });
-        strip.querySelectorAll('[data-p-promote]').forEach((b) => {
-          b.addEventListener('click', () => {
-            moveWindowToRoom(b.getAttribute('data-p-promote'), 'stage');
+          tile.querySelector('[data-p-promote]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            moveWindowToRoom(w.windowId, 'stage');
           });
-        });
-        strip.querySelectorAll('[data-p-close]').forEach((b) => {
-          b.addEventListener('click', () => {
-            const id = b.getAttribute('data-p-close');
-            windows = windows.filter((item) => item.windowId !== id);
+          tile.querySelector('[data-p-close]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            windows = windows.filter((item) => item.windowId !== w.windowId);
             persist();
             renderRoomLayout();
             renderPrivateCrew();
             renderWindows();
           });
+
+          stageEl.appendChild(tile);
         });
       }
     }
+    if (toggleBtn) toggleBtn.setAttribute('aria-expanded', String(privateTranscriptOpen));
+    if (caretEl) caretEl.textContent = privateTranscriptOpen ? '▼' : '▲';
+    if (previewEl) {
+      const latest = privateEvents.length ? privateEvents[privateEvents.length - 1] : null;
+      previewEl.innerHTML = `<strong>Chat (${privateEvents.length})</strong> <span>${
+        latest
+          ? `${escapeHtml(latest.sender)}: ${escapeHtml(latest.text)}`
+          : 'Private scratchpad — isolated from Main Stage & WebM'
+      }</span>`;
+    }
     if (eventsEl) {
+      eventsEl.hidden = !privateTranscriptOpen;
       if (!privateEvents.length) {
         eventsEl.innerHTML =
-          '<div class="muted" style="text-align:center;padding:12px;border:1px dashed rgba(51,65,85,0.85);border-radius:8px;font-size:11px">Bounce ideas off your private crew here. Nothing here appears on Main Stage or in WebM recordings.</div>';
+          '<div class="muted" style="text-align:center;padding:8px;font-size:10.5px">No private messages yet.</div>';
       } else {
         eventsEl.innerHTML = privateEvents
           .map(
@@ -1534,7 +1617,8 @@
   }
 
   function startAgentSpeech(win, char, text, onDone, isReplay) {
-    if (win.muted) {
+    const isPrivate = getRoomId(win) === 'private';
+    if (win.muted || (isPrivate && privateBusMuted)) {
       if (onDone) onDone();
       return;
     }
@@ -1544,25 +1628,30 @@
     const durationMs = Math.min(6000, Math.max(2200, line.length * 72));
     const startedAt = performance.now();
     const habitat = (char.appearance && char.appearance.habitat) || {};
-    liveCaption = {
-      speakerName: char.name,
-      accentHex: habitat.accentHex || (char.appearance && char.appearance.accentColor) || '#60a5fa',
-      text: line,
-      isInterim: false,
-    };
-    if (!isReplay) {
-      recordSceneEvent({
-        type: 'speech',
-        windowId: win.windowId,
+    if (!isPrivate) {
+      liveCaption = {
         speakerName: char.name,
-        role: char.role,
+        accentHex: habitat.accentHex || (char.appearance && char.appearance.accentColor) || '#60a5fa',
         text: line,
-      });
+        isInterim: false,
+      };
+      if (!isReplay) {
+        recordSceneEvent({
+          type: 'speech',
+          windowId: win.windowId,
+          speakerName: char.name,
+          role: char.role,
+          text: line,
+        });
+      }
     }
     const timerId = setTimeout(() => {
       speakingState.delete(win.windowId);
-      renderStageTiles();
-      renderCaptions();
+      if (isPrivate) renderPrivateCrew();
+      else {
+        renderStageTiles();
+        renderCaptions();
+      }
       if (onDone) onDone();
     }, durationMs);
     speakingState.set(win.windowId, { startedAt, durationMs, timerId, text: line });
@@ -1576,8 +1665,11 @@
     }
 
     ensureVisemeLoop();
-    renderStageTiles();
-    renderCaptions();
+    if (isPrivate) renderPrivateCrew();
+    else {
+      renderStageTiles();
+      renderCaptions();
+    }
   }
 
   function pumpSpeechQueue(gen) {
@@ -1644,22 +1736,27 @@
     if (st && st.timerId) clearTimeout(st.timerId);
     speakingState.delete(windowId);
     speechQueue = speechQueue.filter((q) => q.windowId !== windowId);
-    renderStageTiles();
-    renderCaptions();
+    const win = windows.find((w) => w.windowId === windowId);
+    if (getRoomId(win) === 'private') renderPrivateCrew();
+    else {
+      renderStageTiles();
+      renderCaptions();
+    }
   }
 
   function ensureVisemeLoop() {
     if (visemeRaf !== null) return;
     const tick = () => {
-      if (speakingState.size === 0 || viewMode !== 'stage') {
+      const hasPrivateOpen = roomLayout === 'split' || roomLayout === 'private';
+      if (speakingState.size === 0 || (viewMode !== 'stage' && !hasPrivateOpen)) {
         visemeRaf = null;
         return;
       }
       const now = performance.now();
       const directorSpeaking =
         duckingEnabled &&
-        windows.some((w) => {
-          const c = findChar(w.characterId);
+        getStageWindows().some((w) => {
+          const c = charByIdOrFind(w.characterId);
           return c && c.role === 'director' && !w.muted && speakingState.has(w.windowId);
         });
       speakingState.forEach((st, winId) => {
@@ -1667,7 +1764,8 @@
         if (!tile) return;
         const win = windows.find((w) => w.windowId === winId);
         const char = win ? findChar(win.characterId) : null;
-        const ducked = Boolean(directorSpeaking && char && char.role !== 'director');
+        const isPrivate = getRoomId(win) === 'private';
+        const ducked = !isPrivate && Boolean(directorSpeaking && char && char.role !== 'director');
         tile.dataset.ducked = ducked ? 'true' : 'false';
 
         const elapsed = (now - st.startedAt) % Math.max(600, st.text.length * 72);
@@ -1689,6 +1787,10 @@
       visemeRaf = setTimeout(tick, 65);
     };
     visemeRaf = setTimeout(tick, 65);
+  }
+
+  function charByIdOrFind(id) {
+    return findChar(id);
   }
 
   function applyStageBg() {
@@ -1845,6 +1947,7 @@
           <span data-stage-habitat>${escapeHtml(habitat.label)}${panLabel ? ` · ${escapeHtml(panLabel)}` : ''}</span>
           <span class="stage-tile-header-right">
             <span data-stage-status>${speaking ? (ducked ? 'Ducked' : 'Speaking') : qPos > 0 ? `Queued #${qPos}` : escapeHtml(idle)}</span>
+            <button type="button" class="stage-spot-btn promote" data-st-act="to-private" title="Move ${escapeHtml(char.name)} to Private Crew" aria-label="Move ${escapeHtml(char.name)} to Private Crew">→</button>
             <button type="button" class="stage-spot-btn ${isPinned ? 'active' : ''}" data-st-act="spot" aria-label="${isPinned ? `Release spotlight on ${escapeHtml(char.name)}` : `Spotlight ${escapeHtml(char.name)}`}" aria-pressed="${isPinned}" title="${isPinned ? 'Release spotlight pin' : 'Pin spotlight camera'}">◎</button>
           </span>
         </div>
@@ -1874,6 +1977,11 @@
         </div>
         <div class="resize-handle"></div>
       `;
+
+      tile.querySelector('[data-st-act="to-private"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        moveWindowToRoom(win.windowId, 'private');
+      });
 
       tile.querySelector('[data-st-act="spot"]')?.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2153,7 +2261,10 @@
     if (room === 'stage') renderWindows();
     updateTray();
     const busMuted = room === 'private' ? privateBusMuted : stageBusMuted;
-    if (!busMuted) speakText(res.text, char, win.muted);
+    if (!busMuted && !win.muted) {
+      if (room === 'private') startAgentSpeech(win, char, res.text);
+      else speakText(res.text, char, win.muted);
+    }
   }
 
   function renderWindows() {
@@ -3188,6 +3299,7 @@
       const pWins = getPrivateWindows();
       if (!pWins.length) return;
       if (inp) inp.value = '';
+      privateTranscriptOpen = true;
       if (mode === 'broadcast') {
         privateBroadcast = text;
         persist();
@@ -3200,6 +3312,10 @@
       targets.forEach((w) => void sendMessageToWindow(w, text, false, 'private'));
     };
 
+    document.getElementById('private-transcript-toggle')?.addEventListener('click', () => {
+      privateTranscriptOpen = !privateTranscriptOpen;
+      renderPrivateCrew();
+    });
     document.getElementById('private-composer-form')?.addEventListener('submit', (e) => {
       e.preventDefault();
       submitPrivate('prompt');
