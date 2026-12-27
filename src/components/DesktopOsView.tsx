@@ -2,6 +2,7 @@ import { useEffect, useRef, useState, type FormEvent, type PointerEvent as React
 import {
   ChevronDown,
   ChevronUp,
+  Clapperboard,
   Download,
   ExternalLink,
   Focus,
@@ -12,6 +13,8 @@ import {
   MicOff,
   Minus,
   Monitor,
+  Pause,
+  Play,
   Plus,
   Radio,
   RotateCcw,
@@ -63,6 +66,19 @@ import {
   serializeMemoryDigests,
   type StageMemoryDigest,
 } from '../lib/stageMemory';
+import {
+  appendSceneEvent,
+  computeSceneSnapshotAt,
+  createSceneDraft,
+  finalizeSceneRecording,
+  formatSceneTime,
+  getEventsInWindow,
+  parseSceneJson,
+  serializeSceneRecording,
+  type SceneEvent,
+  type ScenePlaybackSpeed,
+  type SceneRecording,
+} from '../lib/stageScene';
 import type {
   LocalServicesConfig,
   RigForgeCharacter,
@@ -212,13 +228,15 @@ interface DesktopOsViewProps {
   onClearBroadcast: () => void;
   onNavigateTab: (tab: 'rigforge' | 'mcp' | 'architecture') => void;
   memories: StageMemoryDigest[];
-  openMenuRequest: { tab: 'memory' | 'stage'; nonce: number } | null;
+  openMenuRequest: { tab: 'memory' | 'scenes' | 'stage'; nonce: number } | null;
   onSaveSessionMemory: (title?: string, clearAfterSave?: boolean) => StageMemoryDigest;
   onToggleMemoryEnabled: (id: string) => void;
   onDeleteMemory: (id: string) => void;
   onImportMemories: (digests: StageMemoryDigest[]) => void;
   onClearMemories: () => void;
 }
+
+const SCENES_STORAGE_KEY = 'stage-framework-scenes-v1';
 
 export function DesktopOsView({
   windows,
@@ -251,13 +269,39 @@ export function DesktopOsView({
   const desktopRef = useRef<HTMLDivElement | null>(null);
   const customBgFileRef = useRef<HTMLInputElement | null>(null);
   const memoryFileRef = useRef<HTMLInputElement | null>(null);
+  const sceneFileRef = useRef<HTMLInputElement | null>(null);
   const zCounterRef = useRef(40);
   const [menuOpen, setMenuOpen] = useState(false);
-  const [menuTab, setMenuTab] = useState<'stage' | 'memory' | 'add' | 'themes' | 'models' | 'servers'>('stage');
+  const [menuTab, setMenuTab] = useState<'stage' | 'memory' | 'scenes' | 'add' | 'themes' | 'models' | 'servers'>('stage');
   const [memoryTitleDraft, setMemoryTitleDraft] = useState('');
   const [clearAfterMemorySave, setClearAfterMemorySave] = useState(false);
   const [expandedMemoryId, setExpandedMemoryId] = useState<string | null>(null);
   const [memoryFeedback, setMemoryFeedback] = useState('');
+  const [scenes, setScenes] = useState<SceneRecording[]>(() => {
+    try {
+      const raw = localStorage.getItem(SCENES_STORAGE_KEY);
+      if (!raw) return [];
+      const parsed = JSON.parse(raw) as SceneRecording[];
+      return Array.isArray(parsed) ? parsed : [];
+    } catch {
+      return [];
+    }
+  });
+  const [sceneTitleDraft, setSceneTitleDraft] = useState('');
+  const [sceneFeedback, setSceneFeedback] = useState('');
+  const [isRecordingScene, setIsRecordingScene] = useState(false);
+  const [recElapsedMs, setRecElapsedMs] = useState(0);
+  const [recEventCount, setRecEventCount] = useState(0);
+  const recDraftRef = useRef<Omit<SceneRecording, 'durationMs' | 'events'> | null>(null);
+  const recEventsRef = useRef<SceneEvent[]>([]);
+  const recStartedAtRef = useRef<number>(0);
+
+  const [replayScene, setReplayScene] = useState<SceneRecording | null>(null);
+  const [replayPlaying, setReplayPlaying] = useState(false);
+  const [replaySpeed, setReplaySpeed] = useState<ScenePlaybackSpeed>(1);
+  const [replayTimeMs, setReplayTimeMs] = useState(0);
+  const replayLastMsRef = useRef<number>(0);
+  const replayTimeRef = useRef<number>(0);
   const [broadcastDraft, setBroadcastDraft] = useState('');
   const [focusedId, setFocusedId] = useState<string | null>(() => windows[0]?.windowId ?? null);
   const [drafts, setDrafts] = useState<Record<string, string>>({});
@@ -273,7 +317,203 @@ export function DesktopOsView({
     setMenuOpen(true);
     setMenuTab(openMenuRequest.tab);
     setMemoryFeedback('');
+    setSceneFeedback('');
   }, [openMenuRequest]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(SCENES_STORAGE_KEY, JSON.stringify(scenes.slice(0, 20)));
+    } catch {
+      // ignore quota errors
+    }
+  }, [scenes]);
+
+  useEffect(() => {
+    if (!isRecordingScene) return;
+    const id = window.setInterval(() => {
+      setRecElapsedMs(Math.max(0, Date.now() - recStartedAtRef.current));
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [isRecordingScene]);
+
+  const recordSceneEvent = (
+    event:
+      | Omit<Extract<SceneEvent, { type: 'stage_bg' }>, 'tMs'>
+      | Omit<Extract<SceneEvent, { type: 'blocking_change' }>, 'tMs'>
+      | Omit<Extract<SceneEvent, { type: 'spotlight_change' }>, 'tMs'>
+      | Omit<Extract<SceneEvent, { type: 'broadcast' }>, 'tMs'>
+      | Omit<Extract<SceneEvent, { type: 'caption' }>, 'tMs'>
+      | Omit<Extract<SceneEvent, { type: 'speech' }>, 'tMs'>,
+  ) => {
+    if (!isRecordingScene || !recDraftRef.current) return;
+    const next = appendSceneEvent(recEventsRef.current, event, recStartedAtRef.current, Date.now());
+    recEventsRef.current = next;
+    setRecEventCount(next.length);
+  };
+
+  const startSceneRecording = () => {
+    onStopAllSpeech();
+    setReplayPlaying(false);
+    setReplayScene(null);
+    const draft = createSceneDraft({
+      title: sceneTitleDraft,
+      initialStageBg: stageBg,
+      initialBlocking: typeof activeBlocking === 'string' ? activeBlocking : 'gallery',
+    });
+    recDraftRef.current = draft;
+    recEventsRef.current = [];
+    recStartedAtRef.current = Date.now();
+    setRecElapsedMs(0);
+    setRecEventCount(0);
+    setIsRecordingScene(true);
+    setSceneTitleDraft('');
+    setSceneFeedback(`Recording "${draft.title}"…`);
+    setViewMode('stage');
+  };
+
+  const stopSceneRecording = () => {
+    if (!isRecordingScene || !recDraftRef.current) return;
+    const elapsed = Math.max(0, Date.now() - recStartedAtRef.current);
+    const saved = finalizeSceneRecording(recDraftRef.current, recEventsRef.current, elapsed);
+    setScenes((prev) => [saved, ...prev].slice(0, 20));
+    recDraftRef.current = null;
+    recEventsRef.current = [];
+    setIsRecordingScene(false);
+    setRecElapsedMs(0);
+    setRecEventCount(0);
+    setSceneFeedback(`Saved "${saved.title}" (${saved.events.length} events · ${formatSceneTime(saved.durationMs)})`);
+  };
+
+  const applyReplaySnapshot = (scene: SceneRecording, atMs: number) => {
+    const snap = computeSceneSnapshotAt(scene, atMs);
+    if (snap.stageBg === 'dim-studio' || snap.stageBg === 'neon-void' || snap.stageBg === 'pure-black' || snap.stageBg === 'custom') {
+      setStageBg(snap.stageBg);
+    }
+    if (snap.blocking === 'gallery' || snap.blocking === 'panel' || snap.blocking === 'director-center' || snap.blocking === 'one-on-one') {
+      const rect = desktopRef.current?.getBoundingClientRect();
+      const vp = rect ? { width: rect.width, height: Math.max(320, rect.height - 40) } : stageSize;
+      applyRectMapWithSpatial(computeBlockingLayout(snap.blocking, getBlockingTiles(), vp, focusedId), vp);
+      setActiveBlocking(snap.blocking);
+    }
+    setPinnedSpotlightId(snap.spotlightWindowId);
+    if (snap.caption) {
+      setLiveCaption({
+        windowId: 'replay',
+        speakerName: snap.caption.speakerName,
+        role: 'friendbot',
+        accentHex: snap.caption.accentHex,
+        text: snap.caption.text,
+        updatedAt: Date.now(),
+      });
+    } else if (snap.broadcast) {
+      setLiveCaption({
+        windowId: 'replay-broadcast',
+        speakerName: 'Director Cue',
+        role: 'user',
+        accentHex: osTheme.accent,
+        text: snap.broadcast,
+        updatedAt: Date.now(),
+      });
+    } else {
+      setLiveCaption(null);
+    }
+  };
+
+  const startSceneReplay = (scene: SceneRecording) => {
+    if (isRecordingScene) stopSceneRecording();
+    onStopAllSpeech();
+    setMenuOpen(false);
+    setViewMode('stage');
+    setReplayScene(scene);
+    setReplayTimeMs(0);
+    replayTimeRef.current = 0;
+    replayLastMsRef.current = -1;
+    applyReplaySnapshot(scene, 0);
+    setReplayPlaying(true);
+  };
+
+  const stopSceneReplay = () => {
+    setReplayPlaying(false);
+    onStopAllSpeech();
+    setReplayScene(null);
+    setReplayTimeMs(0);
+    replayTimeRef.current = 0;
+    replayLastMsRef.current = -1;
+  };
+
+  const scrubSceneReplay = (nextMs: number) => {
+    if (!replayScene) return;
+    const clamped = Math.max(0, Math.min(replayScene.durationMs, nextMs));
+    replayTimeRef.current = clamped;
+    setReplayTimeMs(clamped);
+    replayLastMsRef.current = clamped;
+    applyReplaySnapshot(replayScene, clamped);
+  };
+
+  useEffect(() => {
+    if (!replayPlaying || !replayScene) return;
+    const tickMs = 100;
+    const id = window.setInterval(() => {
+      const next = Math.min(replayScene.durationMs, replayTimeRef.current + tickMs * replaySpeed);
+      replayTimeRef.current = next;
+      const slice = getEventsInWindow(replayScene, replayLastMsRef.current + 1, next);
+      replayLastMsRef.current = next;
+      slice.forEach((ev) => {
+        if (ev.type === 'stage_bg') {
+          if (ev.preset === 'dim-studio' || ev.preset === 'neon-void' || ev.preset === 'pure-black' || ev.preset === 'custom') {
+            setStageBg(ev.preset);
+          }
+        } else if (ev.type === 'blocking_change') {
+          if (ev.preset === 'gallery' || ev.preset === 'panel' || ev.preset === 'director-center' || ev.preset === 'one-on-one') {
+            const rect = desktopRef.current?.getBoundingClientRect();
+            const vp = rect ? { width: rect.width, height: Math.max(320, rect.height - 40) } : stageSize;
+            applyRectMapWithSpatial(computeBlockingLayout(ev.preset, getBlockingTiles(), vp, focusedId), vp);
+            setActiveBlocking(ev.preset);
+          }
+        } else if (ev.type === 'spotlight_change') {
+          setPinnedSpotlightId(ev.spotlightWindowId);
+        } else if (ev.type === 'broadcast') {
+          setLiveCaption({
+            windowId: 'replay-broadcast',
+            speakerName: 'Director Cue',
+            role: 'user',
+            accentHex: osTheme.accent,
+            text: ev.text,
+            updatedAt: Date.now(),
+          });
+        } else if (ev.type === 'caption') {
+          setLiveCaption({
+            windowId: 'replay',
+            speakerName: ev.speakerName,
+            role: 'friendbot',
+            accentHex: ev.accentHex,
+            text: ev.text,
+            updatedAt: Date.now(),
+          });
+        } else if (ev.type === 'speech') {
+          const win = windows.find((w) => w.windowId === ev.windowId);
+          setLiveCaption({
+            windowId: ev.windowId,
+            speakerName: ev.speakerName,
+            role: ev.role,
+            accentHex: ev.role === 'director' ? '#60a5fa' : '#34d399',
+            text: ev.text,
+            updatedAt: Date.now(),
+          });
+          if (win && !win.muted) {
+            const b = boundsMap[win.windowId] ?? { x: 0, y: 0, w: 300, h: 240 };
+            const mix = computeSpatialMix(b, stageSize);
+            void onSpeak(win.windowId, ev.text, true, { pan: mix.pan, gain: mix.gain });
+          }
+        }
+      });
+      setReplayTimeMs(next);
+      if (next >= replayScene.durationMs) {
+        setReplayPlaying(false);
+      }
+    }, tickMs);
+    return () => window.clearInterval(id);
+  }, [replayPlaying, replayScene, replaySpeed]);
   const [probeRows, setProbeRows] = useState<Array<{ label: string; detail: string; ok: boolean }>>([]);
   const [probing, setProbing] = useState(false);
 
@@ -807,6 +1047,7 @@ export function DesktopOsView({
     applyRectMapWithSpatial(layout, vp);
     setActiveBlocking(preset);
     setBlockingMenuOpen(false);
+    recordSceneEvent({ type: 'blocking_change', preset });
   };
 
   const saveCustomBlockingPreset = () => {
@@ -937,6 +1178,13 @@ export function DesktopOsView({
       text,
       updatedAt: Date.now(),
     });
+    recordSceneEvent({
+      type: 'speech',
+      windowId: win.windowId,
+      speakerName: char.name,
+      role: char.role,
+      text,
+    });
     void onSpeak(win.windowId, text, true, { pan: spatial.pan, gain: spatial.gain });
   };
 
@@ -1004,6 +1252,13 @@ export function DesktopOsView({
       text: lead.text,
       updatedAt: Date.now(),
     });
+    recordSceneEvent({
+      type: 'speech',
+      windowId: lead.windowId,
+      speakerName: lead.name,
+      role: lead.role,
+      text: lead.text,
+    });
     if (items) {
       candidates.forEach((c) => {
         void onSpeak(c.windowId, c.text, true, { pan: c.pan, gain: c.gain });
@@ -1031,6 +1286,7 @@ export function DesktopOsView({
       text: clean,
       updatedAt: Date.now(),
     });
+    recordSceneEvent({ type: 'broadcast', text: clean });
     const replies = await onDispatchPrompt(clean, mode, target);
     if (viewMode === 'stage' && replies.length > 0) {
       triggerStageBatchSpeech(replies);
@@ -1719,9 +1975,11 @@ export function DesktopOsView({
                           isPinnedSpotlight={pinnedSpotlightId === win.windowId}
                           isFocused={focusedId === win.windowId}
                           onFocus={() => bringToFront(win.windowId)}
-                          onToggleSpotlight={() =>
-                            setPinnedSpotlightId((prev) => (prev === win.windowId ? null : win.windowId))
-                          }
+                          onToggleSpotlight={() => {
+                            const nextId = pinnedSpotlightId === win.windowId ? null : win.windowId;
+                            setPinnedSpotlightId(nextId);
+                            recordSceneEvent({ type: 'spotlight_change', spotlightWindowId: nextId });
+                          }}
                           onStartDrag={(e) => startDrag(e, win.windowId, true)}
                           onStartResize={(e) => startResize(e, win.windowId, true)}
                           onToggleMute={() => onToggleMute(win.windowId)}
@@ -1740,6 +1998,85 @@ export function DesktopOsView({
                 </div>
               )}
             </div>
+
+            {/* Docked Scene Recorder / Replay Transport Strip (independent of captions) */}
+            {(isRecordingScene || replayScene) && (
+              <div
+                data-testid="stage-scene-bar"
+                role="region"
+                aria-label="Scene recorder transport"
+                className="relative z-[925] flex h-9 shrink-0 items-center justify-between gap-3 border-t border-slate-800 bg-slate-950/95 px-4 text-[11px] text-slate-100 backdrop-blur-xl"
+              >
+                {isRecordingScene ? (
+                  <>
+                    <div className="flex items-center gap-2 font-mono">
+                      <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" aria-hidden="true" />
+                      <span className="font-semibold text-rose-400">REC</span>
+                      <span>{formatSceneTime(recElapsedMs)}</span>
+                      <span className="text-slate-500">· {recEventCount} events</span>
+                    </div>
+                    <button
+                      type="button"
+                      data-testid="stage-scene-stop-btn"
+                      onClick={stopSceneRecording}
+                      className="inline-flex items-center gap-1 rounded border border-rose-500/60 bg-rose-500/20 px-2.5 py-0.5 font-semibold text-rose-200 hover:bg-rose-500/30"
+                    >
+                      <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+                      Stop &amp; Save
+                    </button>
+                  </>
+                ) : replayScene ? (
+                  <>
+                    <div className="flex min-w-0 items-center gap-2">
+                      <button
+                        type="button"
+                        data-testid="replay-play-toggle"
+                        aria-label={replayPlaying ? 'Pause replay' : 'Play replay'}
+                        onClick={() => {
+                          if (!replayPlaying && replayTimeMs >= replayScene.durationMs) {
+                            scrubSceneReplay(0);
+                          }
+                          setReplayPlaying((p) => !p);
+                        }}
+                        className="inline-flex h-6 w-6 shrink-0 items-center justify-center rounded border border-blue-500/50 bg-blue-500/20 text-blue-200 hover:bg-blue-500/30"
+                      >
+                        {replayPlaying ? <Pause className="h-3 w-3" /> : <Play className="h-3 w-3" />}
+                      </button>
+                      <span className="truncate font-semibold text-slate-200">{replayScene.title}</span>
+                      <button
+                        type="button"
+                        data-testid="replay-speed-toggle"
+                        onClick={() => setReplaySpeed((s) => (s === 1 ? 2 : 1))}
+                        className="shrink-0 rounded border border-slate-700 bg-slate-900 px-1.5 py-0.5 font-mono text-[10px] font-semibold text-slate-200 hover:border-slate-500"
+                      >
+                        {replaySpeed}×
+                      </button>
+                    </div>
+                    <input
+                      type="range"
+                      min={0}
+                      max={replayScene.durationMs}
+                      step={100}
+                      value={replayTimeMs}
+                      onChange={(e) => scrubSceneReplay(Number(e.target.value))}
+                      aria-label="Replay timeline scrubber"
+                      className="h-1 flex-1 accent-blue-500"
+                    />
+                    <div className="flex shrink-0 items-center gap-2 font-mono text-[10px] text-slate-400">
+                      <span>{formatSceneTime(replayTimeMs)} / {formatSceneTime(replayScene.durationMs)}</span>
+                      <button
+                        type="button"
+                        onClick={stopSceneReplay}
+                        aria-label="Close replay bar"
+                        className="rounded p-0.5 text-slate-400 hover:bg-slate-800 hover:text-white"
+                      >
+                        <X className="h-3.5 w-3.5" />
+                      </button>
+                    </div>
+                  </>
+                ) : null}
+              </div>
+            )}
 
             {/* Docked Single-Line Live Captions Subtitle Strip (never covers tile buttons) */}
             {captionsEnabled &&
@@ -1993,7 +2330,7 @@ export function DesktopOsView({
             data-command-menu
             role="dialog"
             aria-label="Command Center Menu"
-            className="fixed bottom-12 left-3 z-[950] flex max-h-[calc(100vh-8rem)] w-[min(460px,calc(100vw-24px))] flex-col overflow-hidden rounded-xl border border-slate-300 bg-white/95 shadow-2xl backdrop-blur-xl lg:left-[248px] dark:border-slate-700 dark:bg-[#131A24]/95"
+            className="fixed bottom-12 left-3 z-[950] flex max-h-[calc(100vh-8rem)] w-[min(510px,calc(100vw-24px))] flex-col overflow-hidden rounded-xl border border-slate-300 bg-white/95 shadow-2xl backdrop-blur-xl lg:left-[248px] dark:border-slate-700 dark:bg-[#131A24]/95"
           >
             <div className="flex items-center justify-between border-b border-slate-200 bg-slate-100/90 px-4 py-3 dark:border-slate-800 dark:bg-slate-900/90">
               <div>
@@ -2017,6 +2354,7 @@ export function DesktopOsView({
                 [
                   { id: 'stage', label: 'Stage' },
                   { id: 'memory', label: memories.length > 0 ? `Memory (${memories.length})` : 'Memory' },
+                  { id: 'scenes', label: scenes.length > 0 ? `Scenes (${scenes.length})` : 'Scenes' },
                   { id: 'add', label: 'Add Bot' },
                   { id: 'themes', label: 'Theme' },
                   { id: 'models', label: 'Models' },
@@ -2028,7 +2366,7 @@ export function DesktopOsView({
                   type="button"
                   data-testid={`command-tab-${t.id}`}
                   onClick={() => setMenuTab(t.id)}
-                  className={`whitespace-nowrap border-b-2 px-2.5 py-2 text-xs font-semibold transition-colors ${
+                  className={`whitespace-nowrap border-b-2 px-2 py-2 text-xs font-semibold transition-colors ${
                     menuTab === t.id
                       ? 'border-blue-500 text-slate-900 dark:text-white'
                       : 'border-transparent text-slate-500 hover:text-slate-900 dark:hover:text-slate-200'
@@ -2326,6 +2664,182 @@ export function DesktopOsView({
                           </div>
                         );
                       })}
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {menuTab === 'scenes' && (
+                <div className="space-y-3" data-testid="scenes-panel">
+                  <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-900/60">
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-semibold text-slate-800 dark:text-slate-100">
+                        JSON Scene Recorder
+                      </p>
+                      {isRecordingScene && (
+                        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold text-rose-500">
+                          <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+                          REC {formatSceneTime(recElapsedMs)} · {recEventCount} ev
+                        </span>
+                      )}
+                    </div>
+                    <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
+                      Capture stage background shifts, blocking changes, spotlight cues, broadcasts, and speeches as a lightweight .scene.json timeline.
+                    </p>
+                    <input
+                      type="text"
+                      value={sceneTitleDraft}
+                      onChange={(e) => setSceneTitleDraft(e.target.value)}
+                      disabled={isRecordingScene}
+                      placeholder="Scene take title (optional)…"
+                      aria-label="Scene recording title"
+                      className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950"
+                    />
+                    <div className="flex items-center justify-end gap-2">
+                      {!isRecordingScene ? (
+                        <button
+                          type="button"
+                          data-testid="scene-record-btn"
+                          onClick={startSceneRecording}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-rose-600 px-3 py-1.5 font-semibold text-white hover:bg-rose-500"
+                        >
+                          <Clapperboard className="h-3.5 w-3.5" />
+                          Record Scene
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="scene-stop-btn"
+                          onClick={stopSceneRecording}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/60 bg-rose-500/15 px-3 py-1.5 font-semibold text-rose-600 hover:bg-rose-500/25 dark:text-rose-300"
+                        >
+                          <Square className="h-3 w-3 fill-current" />
+                          Stop &amp; Save
+                        </button>
+                      )}
+                    </div>
+                    {sceneFeedback && (
+                      <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400" role="status">
+                        {sceneFeedback}
+                      </p>
+                    )}
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-between gap-2">
+                    <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                      Saved Scenes ({scenes.length})
+                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        onClick={() => sceneFileRef.current?.click()}
+                        className="rounded border border-slate-300 px-2 py-1 text-[11px] font-medium dark:border-slate-700"
+                      >
+                        Import .scene.json
+                      </button>
+                      <input
+                        ref={sceneFileRef}
+                        type="file"
+                        accept=".json,.scene.json,application/json"
+                        hidden
+                        onChange={async (e) => {
+                          const file = e.target.files?.[0];
+                          if (!file) return;
+                          try {
+                            const incoming = parseSceneJson(await file.text());
+                            setScenes((prev) => {
+                              const seen = new Set(prev.map((s) => s.id));
+                              return [...incoming.filter((s) => !seen.has(s.id)), ...prev].slice(0, 20);
+                            });
+                            setSceneFeedback(`Imported ${incoming.length} scene recording(s).`);
+                          } catch (err) {
+                            setSceneFeedback(
+                              err instanceof Error ? err.message : 'Invalid .scene.json file.',
+                            );
+                          }
+                          e.target.value = '';
+                        }}
+                      />
+                      {scenes.length > 0 && (
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setScenes([]);
+                            stopSceneReplay();
+                            setSceneFeedback('Cleared all saved scenes.');
+                          }}
+                          className="rounded border border-rose-500/40 px-2 py-1 text-[11px] font-medium text-rose-500 hover:bg-rose-500/10"
+                        >
+                          Clear
+                        </button>
+                      )}
+                    </div>
+                  </div>
+
+                  {scenes.length === 0 ? (
+                    <div className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-[11px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                      No recorded scenes yet. Click Record Scene to capture a live stage take.
+                    </div>
+                  ) : (
+                    <div className="space-y-2">
+                      {scenes.map((sc) => (
+                        <div
+                          key={sc.id}
+                          data-testid="scene-item"
+                          className="rounded-lg border border-slate-200 bg-white/70 p-2.5 dark:border-slate-800 dark:bg-slate-900/60"
+                        >
+                          <div className="flex items-start justify-between gap-2">
+                            <div className="min-w-0 flex-1">
+                              <p className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                                {sc.title}
+                              </p>
+                              <p className="mt-0.5 font-mono text-[10px] text-slate-500">
+                                {formatSceneTime(sc.durationMs)} · {sc.events.length} events · {sc.initialBlocking}
+                              </p>
+                            </div>
+                            <div className="flex shrink-0 items-center gap-1">
+                              <button
+                                type="button"
+                                data-testid="scene-play-btn"
+                                onClick={() => startSceneReplay(sc)}
+                                className="inline-flex items-center gap-1 rounded border border-blue-500/60 bg-blue-500/15 px-2 py-0.5 text-[10px] font-semibold text-blue-700 hover:bg-blue-500/25 dark:text-blue-300"
+                              >
+                                <Play className="h-2.5 w-2.5 fill-current" />
+                                Play
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Export ${sc.title}`}
+                                onClick={() => {
+                                  const blob = new Blob([serializeSceneRecording(sc)], {
+                                    type: 'application/json',
+                                  });
+                                  const url = URL.createObjectURL(blob);
+                                  const a = document.createElement('a');
+                                  a.href = url;
+                                  a.download = `${sc.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'stage-take'}.scene.json`;
+                                  a.click();
+                                  URL.revokeObjectURL(url);
+                                }}
+                                className="rounded p-1 text-slate-500 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                              </button>
+                              <button
+                                type="button"
+                                aria-label={`Delete scene ${sc.title}`}
+                                onClick={() => {
+                                  setScenes((prev) => prev.filter((item) => item.id !== sc.id));
+                                  if (replayScene?.id === sc.id) stopSceneReplay();
+                                }}
+                                className="rounded p-1 text-slate-400 hover:bg-rose-500/15 hover:text-rose-500"
+                              >
+                                <Trash2 className="h-3.5 w-3.5" />
+                              </button>
+                            </div>
+                          </div>
+                        </div>
+                      ))}
                     </div>
                   )}
                 </div>
@@ -2663,6 +3177,7 @@ export function DesktopOsView({
                 const next = e.target.value as StageBgPreset;
                 setStageBg(next);
                 setCustomBgOpen(next === 'custom');
+                recordSceneEvent({ type: 'stage_bg', preset: next });
               }}
               className="h-7 rounded-md border border-slate-300 bg-white px-2 text-[11px] font-medium text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100"
             >

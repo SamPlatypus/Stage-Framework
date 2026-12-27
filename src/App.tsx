@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react';
 import {
+  Clapperboard,
   FileCode2,
   GitBranch,
   History,
@@ -122,7 +123,7 @@ export default function App() {
     return Array.isArray(saved) ? saved : [];
   });
 
-  const [openMenuRequest, setOpenMenuRequest] = useState<{ tab: 'memory' | 'stage'; nonce: number } | null>(null);
+  const [openMenuRequest, setOpenMenuRequest] = useState<{ tab: 'memory' | 'scenes' | 'stage'; nonce: number } | null>(null);
 
   const [isDispatching, setIsDispatching] = useState(false);
   const speakingTimersRef = useRef<Map<string, number>>(new Map());
@@ -649,21 +650,33 @@ export default function App() {
 
           <div className="flex shrink-0 items-center gap-2">
             {view === 'desktop' && (
-              <button
-                type="button"
-                data-testid="header-memory-btn"
-                onClick={() => setOpenMenuRequest({ tab: 'memory', nonce: Date.now() })}
-                title="Local stage memory digests injected into next sessions"
-                className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
-              >
-                <History className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
-                Memory
-                {memories.filter((m) => m.enabled).length > 0 && (
-                  <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">
-                    ({memories.filter((m) => m.enabled).length})
-                  </span>
-                )}
-              </button>
+              <>
+                <button
+                  type="button"
+                  data-testid="header-scenes-btn"
+                  onClick={() => setOpenMenuRequest({ tab: 'scenes', nonce: Date.now() })}
+                  title="Record and replay .scene.json timelines"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <Clapperboard className="h-3.5 w-3.5 text-rose-500" aria-hidden="true" />
+                  Scenes
+                </button>
+                <button
+                  type="button"
+                  data-testid="header-memory-btn"
+                  onClick={() => setOpenMenuRequest({ tab: 'memory', nonce: Date.now() })}
+                  title="Local stage memory digests injected into next sessions"
+                  className="inline-flex items-center gap-1.5 whitespace-nowrap rounded-lg border border-slate-300 bg-white px-3 py-2 text-xs font-medium text-slate-700 transition-colors hover:bg-slate-100 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-200 dark:hover:bg-slate-800"
+                >
+                  <History className="h-3.5 w-3.5 text-emerald-500" aria-hidden="true" />
+                  Memory
+                  {memories.filter((m) => m.enabled).length > 0 && (
+                    <span className="font-mono text-[11px] text-emerald-600 dark:text-emerald-400">
+                      ({memories.filter((m) => m.enabled).length})
+                    </span>
+                  )}
+                </button>
+              </>
             )}
             <button
               type="button"

@@ -42,6 +42,10 @@
               <span class="shortcut-glyph">◷</span>
               <span class="shortcut-label">Memory</span>
             </button>
+            <button type="button" class="desktop-shortcut" data-action="open-scenes">
+              <span class="shortcut-glyph">▶</span>
+              <span class="shortcut-label">Scenes</span>
+            </button>
           </div>
         </div>
 
@@ -78,6 +82,31 @@
           </div>
 
           <div id="stage-tiles-layer" class="stage-tiles-layer"></div>
+
+          <!-- Docked Scene Recorder / Replay Transport Strip -->
+          <div id="stage-scene-bar" class="stage-scene-bar" role="region" aria-label="Scene recorder transport" hidden>
+            <div id="stage-scene-rec-view" class="stage-scene-row" hidden>
+              <div class="scene-rec-meta mono">
+                <span class="scene-rec-dot" aria-hidden="true"></span>
+                <span class="scene-rec-label">REC</span>
+                <span id="stage-scene-rec-time">00:00</span>
+                <span id="stage-scene-rec-events" class="muted">· 0 events</span>
+              </div>
+              <button type="button" id="stage-scene-stop-btn" class="scene-stop-btn">■ Stop &amp; Save</button>
+            </div>
+            <div id="stage-scene-replay-view" class="stage-scene-row" hidden>
+              <div class="scene-replay-lead">
+                <button type="button" id="replay-play-toggle" class="scene-icon-btn" aria-label="Pause replay">❚❚</button>
+                <span id="replay-scene-title" class="scene-replay-title"></span>
+                <button type="button" id="replay-speed-toggle" class="scene-speed-btn mono">1×</button>
+              </div>
+              <input type="range" id="replay-scrubber" class="scene-scrubber" min="0" max="1000" step="100" value="0" aria-label="Replay timeline scrubber" />
+              <div class="scene-replay-meta mono">
+                <span id="replay-time-readout">00:00 / 00:00</span>
+                <button type="button" id="replay-close-btn" class="icon-btn scene-close-btn" aria-label="Close replay bar">✕</button>
+              </div>
+            </div>
+          </div>
 
           <!-- Docked Single-Line Live Captions Subtitle Strip -->
           <div id="stage-captions-bar" class="stage-captions-bar" role="status" aria-live="polite" hidden>
@@ -118,6 +147,7 @@
         <nav class="command-tabs" role="tablist" aria-label="Command Center sections">
           <button type="button" role="tab" class="tab-btn active" data-menu-tab="stage">Stage</button>
           <button type="button" role="tab" class="tab-btn" data-menu-tab="memory" id="command-tab-memory">Memory</button>
+          <button type="button" role="tab" class="tab-btn" data-menu-tab="scenes" id="command-tab-scenes">Scenes</button>
           <button type="button" role="tab" class="tab-btn" data-menu-tab="add">Add Bot</button>
           <button type="button" role="tab" class="tab-btn" data-menu-tab="themes">Theme</button>
           <button type="button" role="tab" class="tab-btn" data-menu-tab="models">Models</button>
@@ -205,6 +235,44 @@
             </div>
 
             <div id="memory-list" class="memory-list"></div>
+          </div>
+
+          <!-- Scene Recorder & Replay Tab -->
+          <div class="tab-panel" data-menu-panel="scenes">
+            <div class="scene-box">
+              <div class="row between center gap-2">
+                <div class="field-label">JSON Scene Recorder</div>
+                <span id="scene-panel-rec-status" class="scene-panel-rec mono" hidden>● REC 00:00</span>
+              </div>
+              <p class="muted small" style="margin:0">
+                Capture stage background shifts, blocking changes, spotlight cues, broadcasts, and speeches as a lightweight .scene.json timeline.
+              </p>
+              <input
+                type="text"
+                id="scene-title-input"
+                class="field-input"
+                placeholder="Scene take title (optional)…"
+                aria-label="Scene recording title"
+              />
+              <div class="row between center gap-2" style="justify-content:flex-end">
+                <button type="button" id="scene-record-btn" class="scene-record-btn">● Record Scene</button>
+                <button type="button" id="scene-stop-btn" class="scene-stop-btn" hidden>■ Stop &amp; Save</button>
+              </div>
+              <p id="scene-feedback" class="memory-feedback" role="status" hidden></p>
+            </div>
+
+            <div class="row between center gap-2">
+              <span id="scene-count-label" class="field-label">Saved Scenes (0)</span>
+              <div class="row gap-2">
+                <label class="mini-btn" style="cursor:pointer">
+                  Import .scene.json
+                  <input type="file" id="scene-import-input" accept=".json,.scene.json,application/json" hidden />
+                </label>
+                <button type="button" id="scene-clear-all-btn" class="danger-btn mini-btn" hidden>Clear</button>
+              </div>
+            </div>
+
+            <div id="scene-list" class="memory-list"></div>
           </div>
 
           <!-- Add FriendBot Tab -->

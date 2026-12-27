@@ -25,6 +25,7 @@
   let queueGen = 0;
   const BLOCKING_KEY = 'friendbot-os-blocking-v1';
   const MEMORY_KEY = 'friendbot-os-memory-v1';
+  const SCENES_KEY = 'friendbot-os-scenes-v1';
   let activeBlocking = 'gallery';
   let blockingMenuOpen = false;
   let spotlightEnabled = false;
@@ -33,6 +34,19 @@
   let memories = [];
   let expandedMemoryId = null;
   let memoryFeedbackText = '';
+  let scenes = [];
+  let sceneFeedbackText = '';
+  let isRecordingScene = false;
+  let recDraft = null;
+  let recEvents = [];
+  let recStartedAt = 0;
+  let recTimerId = null;
+  let replayScene = null;
+  let replayPlaying = false;
+  let replaySpeed = 1;
+  let replayTimeMs = 0;
+  let replayLastMs = -1;
+  let replayTimerId = null;
   let liveCaption = null; // { speakerName, accentHex, text, isInterim }
   const speakingState = new Map(); // windowId -> { startedAt, durationMs, timerId, text }
   let visemeRaf = null;
@@ -224,6 +238,383 @@
         memories = memories.filter((m) => m.id !== id);
         saveMemories();
         renderMemoryPanel();
+      });
+    });
+  }
+
+  function formatSceneTime(ms) {
+    const totalSec = Math.max(0, Math.floor((Number(ms) || 0) / 1000));
+    const mins = Math.floor(totalSec / 60);
+    const secs = totalSec % 60;
+    return `${String(mins).padStart(2, '0')}:${String(secs).padStart(2, '0')}`;
+  }
+
+  function loadScenes() {
+    try {
+      const raw = localStorage.getItem(SCENES_KEY);
+      if (!raw) return;
+      const parsed = JSON.parse(raw);
+      if (Array.isArray(parsed)) scenes = parsed.filter((s) => s && s.version === 1 && Array.isArray(s.events));
+    } catch {
+      // ignore corrupted scenes state
+    }
+  }
+
+  function saveScenes() {
+    try {
+      localStorage.setItem(SCENES_KEY, JSON.stringify(scenes.slice(0, 20)));
+    } catch {
+      // ignore quota errors
+    }
+  }
+
+  function recordSceneEvent(ev) {
+    if (!isRecordingScene || !recDraft) return;
+    const lastOffset = recEvents.length ? recEvents[recEvents.length - 1].tMs : 0;
+    const rawOffset = Math.max(0, Date.now() - recStartedAt);
+    const tMs = Math.max(lastOffset, rawOffset);
+    recEvents.push({ ...ev, tMs });
+    renderSceneBar();
+    renderScenesPanel();
+  }
+
+  function computeSceneSnapshot(scene, atMs) {
+    let bg = scene.initialStageBg || 'dim-studio';
+    let blocking = scene.initialBlocking || 'gallery';
+    let spotlightWindowId = null;
+    let broadcast = '';
+    let caption = null;
+    for (const ev of scene.events || []) {
+      if (ev.tMs > atMs) break;
+      if (ev.type === 'stage_bg') bg = ev.preset;
+      else if (ev.type === 'blocking_change') blocking = ev.preset;
+      else if (ev.type === 'spotlight_change') spotlightWindowId = ev.spotlightWindowId || null;
+      else if (ev.type === 'broadcast') broadcast = ev.text || '';
+      else if (ev.type === 'caption') caption = { speakerName: ev.speakerName, accentHex: ev.accentHex, text: ev.text };
+      else if (ev.type === 'speech') {
+        caption = {
+          speakerName: ev.speakerName,
+          accentHex: ev.role === 'director' ? '#60a5fa' : '#34d399',
+          text: ev.text,
+        };
+      }
+    }
+    return { stageBg: bg, blocking, spotlightWindowId, broadcast, caption };
+  }
+
+  function applyReplaySnapshot(scene, atMs) {
+    const snap = computeSceneSnapshot(scene, atMs);
+    if (['dim-studio', 'neon-void', 'pure-black', 'custom'].includes(snap.stageBg)) {
+      stageBg = snap.stageBg;
+      const bgSel = document.getElementById('stage-bg-select');
+      if (bgSel) bgSel.value = stageBg;
+      applyStageBg();
+    }
+    if (['gallery', 'panel', 'director-center', 'one-on-one'].includes(snap.blocking)) {
+      activeBlocking = snap.blocking;
+      const tiles = windows.map((w) => {
+        const c = findChar(w.characterId);
+        return { windowId: w.windowId, role: c ? c.role : 'friendbot', name: c ? c.name : w.windowId };
+      });
+      applyRectMapWithSpatial(computeBlockingLayout(snap.blocking, tiles, getStageViewport(), focusedWindowId));
+    }
+    pinnedSpotlightId = snap.spotlightWindowId;
+    if (snap.caption) {
+      liveCaption = {
+        speakerName: snap.caption.speakerName,
+        accentHex: snap.caption.accentHex,
+        text: snap.caption.text,
+        isInterim: false,
+      };
+    } else if (snap.broadcast) {
+      liveCaption = {
+        speakerName: 'Director Cue',
+        accentHex: theme.accent,
+        text: snap.broadcast,
+        isInterim: false,
+      };
+    } else {
+      liveCaption = null;
+    }
+    renderStageTiles();
+    renderBlockingPopover();
+    renderCaptions();
+  }
+
+  function stopReplayTimer() {
+    if (replayTimerId !== null) {
+      clearInterval(replayTimerId);
+      replayTimerId = null;
+    }
+  }
+
+  function startReplayTimer() {
+    stopReplayTimer();
+    if (!replayPlaying || !replayScene) return;
+    const tickMs = 100;
+    replayTimerId = setInterval(() => {
+      if (!replayScene || !replayPlaying) {
+        stopReplayTimer();
+        return;
+      }
+      const next = Math.min(replayScene.durationMs, replayTimeMs + tickMs * replaySpeed);
+      const fromMs = replayLastMs + 1;
+      replayLastMs = next;
+      replayTimeMs = next;
+      const slice = (replayScene.events || []).filter((e) => e.tMs >= fromMs && e.tMs <= next);
+      slice.forEach((ev) => {
+        if (ev.type === 'stage_bg' && ['dim-studio', 'neon-void', 'pure-black', 'custom'].includes(ev.preset)) {
+          stageBg = ev.preset;
+          const bgSel = document.getElementById('stage-bg-select');
+          if (bgSel) bgSel.value = stageBg;
+          applyStageBg();
+        } else if (ev.type === 'blocking_change' && ['gallery', 'panel', 'director-center', 'one-on-one'].includes(ev.preset)) {
+          activeBlocking = ev.preset;
+          const tiles = windows.map((w) => {
+            const c = findChar(w.characterId);
+            return { windowId: w.windowId, role: c ? c.role : 'friendbot', name: c ? c.name : w.windowId };
+          });
+          applyRectMapWithSpatial(computeBlockingLayout(ev.preset, tiles, getStageViewport(), focusedWindowId));
+          renderBlockingPopover();
+        } else if (ev.type === 'spotlight_change') {
+          pinnedSpotlightId = ev.spotlightWindowId || null;
+          renderStageTiles();
+          renderBlockingPopover();
+        } else if (ev.type === 'broadcast') {
+          liveCaption = { speakerName: 'Director Cue', accentHex: theme.accent, text: ev.text, isInterim: false };
+          renderCaptions();
+        } else if (ev.type === 'caption') {
+          liveCaption = { speakerName: ev.speakerName, accentHex: ev.accentHex, text: ev.text, isInterim: false };
+          renderCaptions();
+        } else if (ev.type === 'speech') {
+          const win = windows.find((w) => w.windowId === ev.windowId);
+          const char = win ? findChar(win.characterId) : null;
+          liveCaption = {
+            speakerName: ev.speakerName,
+            accentHex: ev.role === 'director' ? '#60a5fa' : '#34d399',
+            text: ev.text,
+            isInterim: false,
+          };
+          renderCaptions();
+          if (win && char && !win.muted) {
+            startAgentSpeech(win, char, ev.text, null, true);
+          }
+        }
+      });
+      if (next >= replayScene.durationMs) {
+        replayPlaying = false;
+        stopReplayTimer();
+      }
+      renderSceneBar();
+    }, tickMs);
+  }
+
+  function startSceneRecording() {
+    clearQueueAndStop();
+    stopSceneReplay();
+    const titleInp = document.getElementById('scene-title-input');
+    const customTitle = titleInp ? titleInp.value.trim() : '';
+    const title = customTitle || `Stage Take ${new Date().toISOString().slice(11, 19)}`;
+    recDraft = {
+      version: 1,
+      id: `scene-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+      title,
+      createdAt: new Date().toISOString(),
+      initialStageBg: stageBg,
+      initialBlocking: ['gallery', 'panel', 'director-center', 'one-on-one'].includes(activeBlocking) ? activeBlocking : 'gallery',
+    };
+    recEvents = [];
+    recStartedAt = Date.now();
+    isRecordingScene = true;
+    if (titleInp) titleInp.value = '';
+    sceneFeedbackText = `Recording "${title}"…`;
+    if (recTimerId !== null) clearInterval(recTimerId);
+    recTimerId = setInterval(() => {
+      if (!isRecordingScene) return;
+      renderSceneBar();
+      const statusEl = document.getElementById('scene-panel-rec-status');
+      if (statusEl) {
+        statusEl.textContent = `● REC ${formatSceneTime(Date.now() - recStartedAt)} · ${recEvents.length} ev`;
+      }
+    }, 250);
+    toggleCommandMenu(false);
+    viewMode = 'stage';
+    syncViewModeUI();
+    renderScenesPanel();
+    renderSceneBar();
+  }
+
+  function stopSceneRecording() {
+    if (!isRecordingScene || !recDraft) return;
+    if (recTimerId !== null) {
+      clearInterval(recTimerId);
+      recTimerId = null;
+    }
+    const elapsed = Math.max(0, Date.now() - recStartedAt);
+    const lastEv = recEvents.length ? recEvents[recEvents.length - 1].tMs : 0;
+    const saved = {
+      ...recDraft,
+      durationMs: Math.max(elapsed, lastEv, 1000),
+      events: recEvents.slice(),
+    };
+    scenes = [saved, ...scenes].slice(0, 20);
+    saveScenes();
+    recDraft = null;
+    recEvents = [];
+    isRecordingScene = false;
+    sceneFeedbackText = `Saved "${saved.title}" (${saved.events.length} events · ${formatSceneTime(saved.durationMs)})`;
+    renderSceneBar();
+    renderScenesPanel();
+  }
+
+  function startSceneReplay(scene) {
+    if (isRecordingScene) stopSceneRecording();
+    clearQueueAndStop();
+    toggleCommandMenu(false);
+    replayScene = scene;
+    replayTimeMs = 0;
+    replayLastMs = -1;
+    replayPlaying = true;
+    viewMode = 'stage';
+    syncViewModeUI();
+    applyReplaySnapshot(scene, 0);
+    renderSceneBar();
+    startReplayTimer();
+  }
+
+  function stopSceneReplay() {
+    replayPlaying = false;
+    stopReplayTimer();
+    replayScene = null;
+    replayTimeMs = 0;
+    replayLastMs = -1;
+    renderSceneBar();
+  }
+
+  function scrubSceneReplay(nextMs) {
+    if (!replayScene) return;
+    const clamped = Math.max(0, Math.min(replayScene.durationMs, Number(nextMs) || 0));
+    replayTimeMs = clamped;
+    replayLastMs = clamped;
+    applyReplaySnapshot(replayScene, clamped);
+    renderSceneBar();
+  }
+
+  function renderSceneBar() {
+    const bar = document.getElementById('stage-scene-bar');
+    const recView = document.getElementById('stage-scene-rec-view');
+    const repView = document.getElementById('stage-scene-replay-view');
+    if (!bar || !recView || !repView) return;
+    const show = viewMode === 'stage' && (isRecordingScene || Boolean(replayScene));
+    bar.hidden = !show;
+    if (show) {
+      if (isRecordingScene) {
+        recView.hidden = false;
+        repView.hidden = true;
+        const tEl = document.getElementById('stage-scene-rec-time');
+        const eEl = document.getElementById('stage-scene-rec-events');
+        if (tEl) tEl.textContent = formatSceneTime(Date.now() - recStartedAt);
+        if (eEl) eEl.textContent = `· ${recEvents.length} events`;
+      } else if (replayScene) {
+        recView.hidden = true;
+        repView.hidden = false;
+        const playBtn = document.getElementById('replay-play-toggle');
+        const titleEl = document.getElementById('replay-scene-title');
+        const speedBtn = document.getElementById('replay-speed-toggle');
+        const scrub = document.getElementById('replay-scrubber');
+        const readout = document.getElementById('replay-time-readout');
+        if (playBtn) {
+          playBtn.textContent = replayPlaying ? '❚❚' : '▶';
+          playBtn.setAttribute('aria-label', replayPlaying ? 'Pause replay' : 'Play replay');
+        }
+        if (titleEl) titleEl.textContent = replayScene.title;
+        if (speedBtn) speedBtn.textContent = `${replaySpeed}×`;
+        if (scrub) {
+          scrub.max = String(Math.max(100, replayScene.durationMs));
+          scrub.value = String(replayTimeMs);
+        }
+        if (readout) readout.textContent = `${formatSceneTime(replayTimeMs)} / ${formatSceneTime(replayScene.durationMs)}`;
+      }
+    }
+    requestAnimationFrame(fitStageTilesToLayer);
+  }
+
+  function renderScenesPanel() {
+    const tabBtn = document.getElementById('command-tab-scenes');
+    const recBtn = document.getElementById('scene-record-btn');
+    const stopBtn = document.getElementById('scene-stop-btn');
+    const titleInp = document.getElementById('scene-title-input');
+    const statusEl = document.getElementById('scene-panel-rec-status');
+    const fb = document.getElementById('scene-feedback');
+    const countLabel = document.getElementById('scene-count-label');
+    const clearBtn = document.getElementById('scene-clear-all-btn');
+    const list = document.getElementById('scene-list');
+
+    if (tabBtn) tabBtn.textContent = scenes.length ? `Scenes (${scenes.length})` : 'Scenes';
+    if (recBtn) recBtn.hidden = isRecordingScene;
+    if (stopBtn) stopBtn.hidden = !isRecordingScene;
+    if (titleInp) titleInp.disabled = isRecordingScene;
+    if (statusEl) {
+      statusEl.hidden = !isRecordingScene;
+      if (isRecordingScene) statusEl.textContent = `● REC ${formatSceneTime(Date.now() - recStartedAt)} · ${recEvents.length} ev`;
+    }
+    if (fb) {
+      fb.hidden = !sceneFeedbackText;
+      fb.textContent = sceneFeedbackText;
+    }
+    if (countLabel) countLabel.textContent = `Saved Scenes (${scenes.length})`;
+    if (clearBtn) clearBtn.hidden = scenes.length === 0;
+    if (!list) return;
+    if (!scenes.length) {
+      list.innerHTML = '<div class="muted small" style="text-align:center;padding:14px;border:1px dashed var(--border);border-radius:8px;margin:0">No recorded scenes yet. Click Record Scene to capture a live stage take.</div>';
+      return;
+    }
+    list.innerHTML = scenes
+      .map(
+        (sc) => `
+        <div class="scene-card" data-scene-card="${escapeHtml(sc.id)}">
+          <div class="memory-card-head">
+            <div style="min-width:0;flex:1">
+              <div class="memory-card-title" style="cursor:default;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(sc.title)}</div>
+              <div class="memory-card-meta mono">${formatSceneTime(sc.durationMs)} · ${(sc.events || []).length} events · ${escapeHtml(sc.initialBlocking || 'gallery')}</div>
+            </div>
+            <div class="row" style="gap:4px;flex-shrink:0">
+              <button type="button" class="scene-play-btn" data-sc-play="${escapeHtml(sc.id)}">▶ Play</button>
+              <button type="button" class="icon-btn" data-sc-export="${escapeHtml(sc.id)}" aria-label="Export ${escapeHtml(sc.title)}" title="Export .scene.json">↓</button>
+              <button type="button" class="icon-btn" data-sc-del="${escapeHtml(sc.id)}" aria-label="Delete scene ${escapeHtml(sc.title)}">✕</button>
+            </div>
+          </div>
+        </div>
+      `,
+      )
+      .join('');
+
+    list.querySelectorAll('[data-sc-play]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sc = scenes.find((s) => s.id === btn.getAttribute('data-sc-play'));
+        if (sc) startSceneReplay(sc);
+      });
+    });
+    list.querySelectorAll('[data-sc-export]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const sc = scenes.find((s) => s.id === btn.getAttribute('data-sc-export'));
+        if (!sc) return;
+        const blob = new Blob([JSON.stringify(sc, null, 2)], { type: 'application/json' });
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = `${sc.title.toLowerCase().replace(/[^a-z0-9]+/g, '-') || 'stage-take'}.scene.json`;
+        a.click();
+        URL.revokeObjectURL(url);
+      });
+    });
+    list.querySelectorAll('[data-sc-del]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const id = btn.getAttribute('data-sc-del');
+        scenes = scenes.filter((s) => s.id !== id);
+        if (replayScene && replayScene.id === id) stopSceneReplay();
+        saveScenes();
+        renderScenesPanel();
       });
     });
   }
@@ -467,6 +858,7 @@
     });
     const rectMap = computeBlockingLayout(presetId, tiles, getStageViewport(), pinnedSpotlightId || focusedWindowId);
     applyRectMapWithSpatial(rectMap);
+    recordSceneEvent({ type: 'blocking_change', preset: presetId });
     renderBlockingPopover();
   }
 
@@ -635,7 +1027,7 @@
     renderCaptions();
   }
 
-  function startAgentSpeech(win, char, text, onDone) {
+  function startAgentSpeech(win, char, text, onDone, isReplay) {
     if (win.muted) {
       if (onDone) onDone();
       return;
@@ -652,6 +1044,15 @@
       text: line,
       isInterim: false,
     };
+    if (!isReplay) {
+      recordSceneEvent({
+        type: 'speech',
+        windowId: win.windowId,
+        speakerName: char.name,
+        role: char.role,
+        text: line,
+      });
+    }
     const timerId = setTimeout(() => {
       speakingState.delete(win.windowId);
       renderStageTiles();
@@ -817,6 +1218,7 @@
       applyStageBg();
       syncStageBroadcastTargets();
       renderStageTiles();
+      renderSceneBar();
       renderCaptions();
       renderBlockingPopover();
       ensureVisemeLoop();
@@ -825,6 +1227,7 @@
       if (bar) bar.hidden = true;
       stageBroadcastOpen = false;
       blockingMenuOpen = false;
+      renderSceneBar();
       renderBlockingPopover();
       renderWindows();
     }
@@ -967,6 +1370,7 @@
       tile.querySelector('[data-st-act="spot"]')?.addEventListener('click', (e) => {
         e.stopPropagation();
         pinnedSpotlightId = pinnedSpotlightId === win.windowId ? null : win.windowId;
+        recordSceneEvent({ type: 'spotlight_change', spotlightWindowId: pinnedSpotlightId });
         renderStageTiles();
         renderBlockingPopover();
       });
@@ -1505,6 +1909,7 @@
     renderModelsMatrix();
     renderLaunchScript();
     renderMemoryPanel();
+    renderScenesPanel();
   }
 
   function renderModelsMatrix() {
@@ -1623,6 +2028,8 @@
           void probeAllServers();
         } else if (act === 'open-memory') {
           openMenuTab('memory');
+        } else if (act === 'open-scenes') {
+          openMenuTab('scenes');
         }
       });
     });
@@ -1702,6 +2109,53 @@
       memoryFeedbackText = 'Cleared all saved memories.';
       saveMemories();
       renderMemoryPanel();
+    });
+
+    document.getElementById('scene-record-btn')?.addEventListener('click', startSceneRecording);
+    document.getElementById('scene-stop-btn')?.addEventListener('click', stopSceneRecording);
+    document.getElementById('stage-scene-stop-btn')?.addEventListener('click', stopSceneRecording);
+    document.getElementById('replay-play-toggle')?.addEventListener('click', () => {
+      if (!replayScene) return;
+      if (!replayPlaying && replayTimeMs >= replayScene.durationMs) {
+        scrubSceneReplay(0);
+      }
+      replayPlaying = !replayPlaying;
+      if (replayPlaying) startReplayTimer();
+      else stopReplayTimer();
+      renderSceneBar();
+    });
+    document.getElementById('replay-speed-toggle')?.addEventListener('click', () => {
+      replaySpeed = replaySpeed === 1 ? 2 : 1;
+      renderSceneBar();
+    });
+    document.getElementById('replay-scrubber')?.addEventListener('input', (e) => {
+      scrubSceneReplay(Number(e.target.value));
+    });
+    document.getElementById('replay-close-btn')?.addEventListener('click', stopSceneReplay);
+    document.getElementById('scene-clear-all-btn')?.addEventListener('click', () => {
+      scenes = [];
+      stopSceneReplay();
+      saveScenes();
+      sceneFeedbackText = 'Cleared all saved scenes.';
+      renderScenesPanel();
+    });
+    document.getElementById('scene-import-input')?.addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      try {
+        const parsed = JSON.parse(await file.text());
+        const arr = Array.isArray(parsed) ? parsed : [parsed];
+        const valid = arr.filter((s) => s && s.version === 1 && typeof s.id === 'string' && typeof s.title === 'string' && Array.isArray(s.events));
+        if (!valid.length) throw new Error('No valid .scene.json recordings found.');
+        const existing = new Set(scenes.map((s) => s.id));
+        scenes = [...valid.filter((s) => !existing.has(s.id)), ...scenes].slice(0, 20);
+        saveScenes();
+        sceneFeedbackText = `Imported ${valid.length} scene recording(s).`;
+      } catch (err) {
+        sceneFeedbackText = `Import error: ${err.message}`;
+      }
+      renderScenesPanel();
+      e.target.value = '';
     });
 
     document.getElementById('tile-windows-btn')?.addEventListener('click', tileAllWindows);
@@ -1877,6 +2331,7 @@
     document.getElementById('stage-bg-select')?.addEventListener('change', (e) => {
       stageBg = e.target.value;
       applyStageBg();
+      recordSceneEvent({ type: 'stage_bg', preset: stageBg });
     });
 
     document.getElementById('stage-bg-file')?.addEventListener('change', (e) => {
@@ -1998,6 +2453,7 @@
         text,
         isInterim: false,
       };
+      recordSceneEvent({ type: 'broadcast', text });
       renderCaptions();
 
       const targets = windows.filter((w) => target === 'all' || w.windowId === target);
@@ -2125,6 +2581,7 @@
   loadPersisted();
   loadBlockingState();
   loadMemories();
+  loadScenes();
   if (windows.length === 0) {
     seedDefaultWindows();
   }
