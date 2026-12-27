@@ -1,4 +1,5 @@
 export type AgentRole = 'director' | 'friendbot';
+export type StageRoomId = 'stage' | 'private';
 
 export type VerbosityLevel = 'concise' | 'balanced' | 'expansive';
 
@@ -123,6 +124,7 @@ export interface WindowRuntime {
   error: string | null;
   busy: boolean;
   speaking: boolean;
+  roomId?: StageRoomId;
 }
 
 export type StageEventKind =
@@ -148,6 +150,7 @@ export interface StageEvent {
   toolName?: string;
   backend?: 'local-sim' | 'llama.cpp';
   latencyMs?: number;
+  roomId?: StageRoomId;
 }
 
 export interface LocalServicesConfig {

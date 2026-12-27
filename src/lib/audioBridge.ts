@@ -9,6 +9,7 @@ export interface SpeakResult {
 export interface SpeakOptions {
   agentKey?: string;
   role?: 'director' | 'friendbot';
+  roomId?: 'stage' | 'private';
   allowSimultaneous?: boolean;
   spatial?: { pan: number; gain: number };
 }
@@ -26,6 +27,14 @@ export function setStageSpatialEnabled(enabled: boolean): void {
 
 export function setStageDuckingEnabled(enabled: boolean): void {
   stageAudioMixer.setDuckingEnabled(enabled);
+}
+
+export function setRoomAudioMuted(roomId: 'stage' | 'private', muted: boolean): void {
+  stageAudioMixer.setRoomMuted(roomId, muted);
+}
+
+export function getStageAudioRecordStream(): MediaStream | null {
+  return stageAudioMixer.getStageRecordStream();
 }
 
 export function getAgentAmplitude(agentKey: string): number {
@@ -95,6 +104,7 @@ export async function speakWithVoiceProfile(
         const attachedToMixer = stageAudioMixer.attachChannel({
           agentKey: channelKey,
           role: options?.role ?? 'friendbot',
+          roomId: options?.roomId ?? 'stage',
           audio,
           objectUrl: url,
           pan: options?.spatial?.pan ?? 0,

@@ -127,7 +127,7 @@ export function StageAvatarTile({
     cameraState === 'dimmed' ? 0.42 : isDucked ? 0.76 : 1;
   const computedTransform =
     cameraState === 'spotlight'
-      ? 'scale(1.018)'
+      ? 'scale(1.012)'
       : cameraState === 'dimmed'
         ? 'scale(0.965)'
         : 'scale(1)';

@@ -21,6 +21,7 @@ export interface SceneRecording {
   durationMs: number;
   initialStageBg: string;
   initialBlocking: string;
+  roomId?: 'stage' | 'private';
   events: SceneEvent[];
 }
 
@@ -45,6 +46,7 @@ export function createSceneDraft(params: {
   title?: string;
   initialStageBg: string;
   initialBlocking: string;
+  roomId?: 'stage' | 'private';
   now?: string;
 }): Omit<SceneRecording, 'durationMs' | 'events'> {
   const createdAt = params.now ?? new Date().toISOString();
@@ -56,6 +58,7 @@ export function createSceneDraft(params: {
     createdAt,
     initialStageBg: params.initialStageBg || 'dim-studio',
     initialBlocking: params.initialBlocking || 'gallery',
+    roomId: params.roomId === 'private' ? 'private' : 'stage',
   };
 }
 

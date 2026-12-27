@@ -49,6 +49,7 @@ const STORAGE_KEYS = {
   windows: 'stage-framework-windows-v1',
   events: 'stage-framework-events-v1',
   broadcast: 'stage-framework-broadcast-v1',
+  privateBroadcast: 'stage-framework-private-broadcast-v1',
   services: 'stage-framework-services-v1',
   theme: 'stage-framework-theme-v1',
   memories: 'stage-framework-memory-v1',
@@ -108,6 +109,9 @@ export default function App() {
 
   const [activeBroadcast, setActiveBroadcast] = useState<string>(() =>
     loadJson<string>(STORAGE_KEYS.broadcast, ''),
+  );
+  const [privateBroadcast, setPrivateBroadcast] = useState<string>(() =>
+    loadJson<string>(STORAGE_KEYS.privateBroadcast, ''),
   );
 
   const [services, setServices] = useState<LocalServicesConfig>(() =>
@@ -190,6 +194,14 @@ export default function App() {
 
   useEffect(() => {
     try {
+      localStorage.setItem(STORAGE_KEYS.privateBroadcast, JSON.stringify(privateBroadcast));
+    } catch {
+      // ignore
+    }
+  }, [privateBroadcast]);
+
+  useEffect(() => {
+    try {
       localStorage.setItem(STORAGE_KEYS.services, JSON.stringify(services));
     } catch {
       // ignore
@@ -214,7 +226,7 @@ export default function App() {
     setWindows((prev) => prev.filter((w) => w.characterId !== id));
   };
 
-  const handleMountCharacter = (characterId: string) => {
+  const handleMountCharacter = (characterId: string, roomId: 'stage' | 'private' = 'stage') => {
     const char = characters.find((c) => c.id === characterId);
     if (!char) return;
     const nextOrder = windows.length > 0 ? Math.max(...windows.map((w) => w.order)) + 1 : 0;
@@ -225,7 +237,7 @@ export default function App() {
       paused: false,
       muted: false,
       currentStateId: char.stateMachine.initialState,
-      lastTransitionReason: 'Mounted onto live stage.',
+      lastTransitionReason: `Mounted into ${roomId === 'private' ? 'Private Crew' : 'Main Stage'}.`,
       lastRagHits: [],
       lastLatencyMs: null,
       lastBackendUsed: null,
@@ -233,6 +245,7 @@ export default function App() {
       error: null,
       busy: false,
       speaking: false,
+      roomId,
     };
     setWindows((prev) => [...prev, newWindow]);
     setEvents((prev) =>
@@ -244,11 +257,18 @@ export default function App() {
           sourceName: 'Stage Runtime',
           sourceRole: 'director_bus',
           target: 'all',
-          text: `Mounted "${char.name}" (.rigforge) into isolated window.`,
+          text: `Mounted "${char.name}" (.rigforge) into ${roomId === 'private' ? 'Private Crew' : 'Main Stage'}.`,
+          roomId,
         }),
       ),
     );
     setView((prev) => (prev === 'desktop' ? 'desktop' : 'stage'));
+  };
+
+  const handleMoveWindowToRoom = (windowId: string, targetRoom: 'stage' | 'private') => {
+    setWindows((prev) =>
+      prev.map((w) => (w.windowId === windowId ? { ...w, roomId: targetRoom } : w)),
+    );
   };
 
   const handleRemoveWindow = (windowId: string) => {
@@ -334,6 +354,7 @@ export default function App() {
     const res = await speakWithVoiceProfile(line, char.voice, services.kokoroEndpoint, {
       agentKey: windowId,
       role: char.role,
+      roomId: win.roomId === 'private' ? 'private' : 'stage',
       allowSimultaneous,
       spatial,
     });
@@ -384,22 +405,26 @@ export default function App() {
     text: string,
     mode: 'prompt' | 'broadcast',
     targetWindowId: 'all' | string,
+    roomId: 'stage' | 'private' = 'stage',
   ): Promise<Array<{ windowId: string; characterId: string; name: string; role: 'director' | 'friendbot'; text: string }>> => {
-    handleStopAllSpeech();
+    if (roomId === 'stage') handleStopAllSpeech();
     const isBroadcast = mode === 'broadcast';
-    const effectiveBroadcast = isBroadcast ? text : activeBroadcast;
+    const currentRoomBroadcast = roomId === 'private' ? privateBroadcast : activeBroadcast;
+    const effectiveBroadcast = isBroadcast ? text : currentRoomBroadcast;
 
     if (isBroadcast) {
-      setActiveBroadcast(text);
+      if (roomId === 'private') setPrivateBroadcast(text);
+      else setActiveBroadcast(text);
     }
 
     const inboundEvent = createStageEvent(events, {
       kind: isBroadcast ? 'director_broadcast' : 'user_prompt',
       sourceWindowId: null,
-      sourceName: isBroadcast ? 'Director Bus' : 'You',
+      sourceName: isBroadcast ? (roomId === 'private' ? 'Private Bus' : 'Director Bus') : 'You',
       sourceRole: isBroadcast ? 'director_bus' : 'user',
       target: targetWindowId,
       text,
+      roomId,
     });
 
     const baseStream = appendStageEvent(events, inboundEvent);
@@ -408,6 +433,7 @@ export default function App() {
     const eligibleWindows = windows.filter(
       (w) =>
         !w.paused &&
+        (w.roomId === 'private' ? 'private' : 'stage') === roomId &&
         (targetWindowId === 'all' || w.windowId === targetWindowId) &&
         characters.some((c) => c.id === w.characterId),
     );
@@ -428,12 +454,12 @@ export default function App() {
       text: string;
     }> = [];
 
-    // Concurrent execution across isolated agent windows
-    const latestMemory = getLatestMemorySnippet(memories);
+    // Concurrent execution across isolated agent windows inside the target room
+    const latestMemory = getLatestMemorySnippet(memories, undefined, roomId);
     await Promise.allSettled(
       eligibleWindows.map(async (win) => {
         const char = characters.find((c) => c.id === win.characterId)!;
-        const stageMemoryBlock = buildMemoryContextBlock(memories, char.id);
+        const stageMemoryBlock = buildMemoryContextBlock(memories, char.id, 3, roomId);
         const result = await runWindowTurn({
           character: char,
           runtime: win,
@@ -475,6 +501,7 @@ export default function App() {
                 target: 'all',
                 text: `${win.currentStateId} → ${result.nextStateId}: ${result.transitionReason}`,
                 stateId: result.nextStateId,
+                roomId,
               }),
             );
           }
@@ -491,6 +518,7 @@ export default function App() {
               ragTitles: result.ragTitles,
               backend: result.backend,
               latencyMs: result.latencyMs,
+              roomId,
             }),
           );
           return nextStream;
@@ -703,22 +731,27 @@ export default function App() {
               characters={characters}
               events={events}
               activeBroadcast={activeBroadcast}
+              privateBroadcast={privateBroadcast}
               themeMode={theme}
               services={services}
               isDispatching={isDispatching}
               memories={memories}
               openMenuRequest={openMenuRequest}
-              onSaveSessionMemory={(title, clearAfterSave) => {
+              onSaveSessionMemory={(title, clearAfterSave, roomId = 'stage') => {
                 const digest = buildSessionDigest({
                   events,
                   characters,
-                  activeBroadcast,
+                  activeBroadcast: roomId === 'private' ? privateBroadcast : activeBroadcast,
                   title,
+                  roomId,
                 });
                 setMemories((prev) => [digest, ...prev].slice(0, 30));
                 if (clearAfterSave) {
-                  setEvents([]);
-                  setActiveBroadcast('');
+                  setEvents((prev) =>
+                    prev.filter((e) => (e.roomId === 'private' ? 'private' : 'stage') !== roomId),
+                  );
+                  if (roomId === 'private') setPrivateBroadcast('');
+                  else setActiveBroadcast('');
                 }
                 return digest;
               }}
@@ -737,7 +770,10 @@ export default function App() {
               }
               onClearMemories={() => setMemories([])}
               onToggleThemeMode={setTheme}
-              onDispatchPrompt={(text, mode, target) => handleDispatchPrompt(text, mode, target)}
+              onDispatchPrompt={(text, mode, target, roomId = 'stage') =>
+                handleDispatchPrompt(text, mode, target, roomId)
+              }
+              onMoveWindowToRoom={handleMoveWindowToRoom}
               onToggleMute={handleToggleMute}
               onSpeak={(winId, text, allowSimultaneous, spatial) =>
                 handleSpeak(winId, text, allowSimultaneous, spatial)
@@ -749,6 +785,7 @@ export default function App() {
               onUpdateCharacter={handleSaveCharacter}
               onRestoreDefaults={handleRestoreDefaults}
               onClearBroadcast={() => setActiveBroadcast('')}
+              onClearPrivateBroadcast={() => setPrivateBroadcast('')}
               onNavigateTab={(tab) => setView(tab)}
             />
           )}

@@ -22,6 +22,7 @@ export function createInitialWindows(characters: RigForgeCharacter[]): WindowRun
     error: null,
     busy: false,
     speaking: false,
+    roomId: 'stage',
   }));
 }
 
@@ -68,7 +69,9 @@ export function buildWindowContextPacket(
     character.stateMachine.states.find((s) => s.id === transition.nextStateId) ??
     character.stateMachine.states[0];
 
+  const targetRoom = runtime.roomId === 'private' ? 'private' : 'stage';
   const publicTrail = recentEvents
+    .filter((e) => (e.roomId === 'private' ? 'private' : 'stage') === targetRoom)
     .filter((e) => e.kind === 'user_prompt' || e.kind === 'director_broadcast' || e.kind === 'agent_output')
     .slice(-6)
     .map((e) => `${e.sourceName}: ${e.text}`)

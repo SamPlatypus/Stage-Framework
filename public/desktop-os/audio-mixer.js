@@ -6,6 +6,10 @@
   const DUCK_GAIN = 0.28;
 
   let ctx = null;
+  let stageBus = null;
+  let privateBus = null;
+  let stageRecordDest = null;
+  const roomMuted = { stage: false, private: false };
   let spatialEnabled = true;
   let duckingEnabled = true;
   const channels = new Map();
@@ -20,6 +24,12 @@
       if (!Ctor) return null;
       try {
         ctx = new Ctor();
+        stageBus = ctx.createGain();
+        privateBus = ctx.createGain();
+        stageBus.gain.value = roomMuted.stage ? 0 : 1;
+        privateBus.gain.value = roomMuted.private ? 0 : 1;
+        stageBus.connect(ctx.destination);
+        privateBus.connect(ctx.destination);
       } catch {
         return null;
       }
@@ -28,6 +38,35 @@
       ctx.resume().catch(() => {});
     }
     return ctx;
+  }
+
+  function setRoomMuted(roomId, muted) {
+    const key = roomId === 'private' ? 'private' : 'stage';
+    roomMuted[key] = Boolean(muted);
+    const bus = key === 'private' ? privateBus : stageBus;
+    if (bus && ctx) {
+      bus.gain.setTargetAtTime(roomMuted[key] ? 0 : 1, ctx.currentTime, 0.03);
+    } else if (bus) {
+      bus.gain.value = roomMuted[key] ? 0 : 1;
+    }
+  }
+
+  function isRoomMuted(roomId) {
+    return roomMuted[roomId === 'private' ? 'private' : 'stage'];
+  }
+
+  function getStageRecordStream() {
+    const audioCtx = ensureContext();
+    if (!audioCtx || !stageBus) return null;
+    if (!stageRecordDest) {
+      try {
+        stageRecordDest = audioCtx.createMediaStreamDestination();
+        stageBus.connect(stageRecordDest);
+      } catch {
+        return null;
+      }
+    }
+    return stageRecordDest.stream;
   }
 
   function computeSpatialMix(bounds, viewport) {
@@ -49,12 +88,16 @@
   }
 
   function recomputeDucking() {
-    const directorSpeaking =
-      duckingEnabled &&
-      Array.from(channels.values()).some((ch) => ch.role === 'director');
+    const directorRooms = new Set();
+    if (duckingEnabled) {
+      channels.forEach((ch) => {
+        if (ch.role === 'director') directorRooms.add(ch.roomId || 'stage');
+      });
+    }
     const now = ctx ? ctx.currentTime : 0;
     channels.forEach((ch) => {
-      ch.duckMultiplier = directorSpeaking && ch.role !== 'director' ? DUCK_GAIN : 1;
+      const room = ch.roomId || 'stage';
+      ch.duckMultiplier = directorRooms.has(room) && ch.role !== 'director' ? DUCK_GAIN : 1;
       const targetGain = (spatialEnabled ? ch.baseGain : 1) * ch.duckMultiplier;
       if (ctx) {
         ch.gainNode.gain.setTargetAtTime(targetGain, now, 0.06);
@@ -85,10 +128,11 @@
     recomputeDucking();
   }
 
-  function attachChannel({ agentKey, role, audio, objectUrl, pan = 0, gain = 1 }) {
+  function attachChannel({ agentKey, role, roomId = 'stage', audio, objectUrl, pan = 0, gain = 1 }) {
     const audioCtx = ensureContext();
     if (!audioCtx) return false;
     stopChannel(agentKey);
+    const room = roomId === 'private' ? 'private' : 'stage';
     try {
       const source = audioCtx.createMediaElementSource(audio);
       const gainNode = audioCtx.createGain();
@@ -105,11 +149,13 @@
       source.connect(gainNode);
       gainNode.connect(pannerNode);
       pannerNode.connect(analyser);
-      analyser.connect(audioCtx.destination);
+      const bus = room === 'private' ? privateBus : stageBus;
+      analyser.connect(bus || audioCtx.destination);
 
       channels.set(agentKey, {
         agentKey,
         role: role === 'director' ? 'director' : 'friendbot',
+        roomId: room,
         audio,
         objectUrl,
         source,
@@ -174,6 +220,9 @@
     formatPanLabel,
     setSpatialEnabled,
     setDuckingEnabled,
+    setRoomMuted,
+    isRoomMuted,
+    getStageRecordStream,
     attachChannel,
     updateSpatial,
     getAmplitude,

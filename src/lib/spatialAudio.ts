@@ -19,6 +19,7 @@ export interface SpatialMix {
 export interface ActiveSpeakerDescriptor {
   agentKey: string;
   role: 'director' | 'friendbot';
+  roomId?: 'stage' | 'private';
 }
 
 export const DEFAULT_MAX_PAN = 0.85;
@@ -74,13 +75,20 @@ export function computeDuckingMultipliers(
   options: { enabled: boolean; duckGain?: number },
 ): Record<string, number> {
   const duckGain = clamp(options.duckGain ?? DEFAULT_DUCK_GAIN, 0.05, 1);
-  const directorSpeaking =
-    options.enabled && activeSpeakers.some((s) => s.role === 'director');
+  const directorByRoom = new Set<'stage' | 'private'>();
+  if (options.enabled) {
+    for (const speaker of activeSpeakers) {
+      if (speaker.role === 'director') {
+        directorByRoom.add(speaker.roomId === 'private' ? 'private' : 'stage');
+      }
+    }
+  }
 
   const result: Record<string, number> = {};
   for (const speaker of activeSpeakers) {
+    const room = speaker.roomId === 'private' ? 'private' : 'stage';
     result[speaker.agentKey] =
-      directorSpeaking && speaker.role !== 'director' ? duckGain : 1;
+      directorByRoom.has(room) && speaker.role !== 'director' ? duckGain : 1;
   }
   return result;
 }

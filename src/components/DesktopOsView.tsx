@@ -1,8 +1,10 @@
 import { useEffect, useRef, useState, type FormEvent, type PointerEvent as ReactPointerEvent } from 'react';
 import {
+  ArrowRightToLine,
   ChevronDown,
   ChevronUp,
   Clapperboard,
+  Columns2,
   Download,
   ExternalLink,
   Focus,
@@ -29,14 +31,31 @@ import {
   X,
 } from 'lucide-react';
 import { AgentAvatar } from './AgentAvatar';
+import { PrivateCrewPanel } from './PrivateCrewPanel';
 import { StageAvatarTile } from './StageAvatarTile';
 import {
+  getAgentAmplitude,
+  getStageAudioRecordStream,
+  setRoomAudioMuted,
   setStageDuckingEnabled,
   setStageSpatialEnabled,
   startLocalDictation,
   updateAgentSpatialMix,
   type SpeechRecognitionController,
 } from '../lib/audioBridge';
+import {
+  clampSplitRatio,
+  DEFAULT_SPLIT_RATIO,
+  filterEventsByRoom,
+  filterWindowsByRoom,
+  getRoomCounts,
+  type RoomLayoutMode,
+} from '../lib/stageRooms';
+import {
+  startStageWebmRecording,
+  type WebmCaptureMode,
+  type WebmRecorderHandle,
+} from '../lib/stageWebmRecorder';
 import { computeSpatialMix, type SpatialMix } from '../lib/spatialAudio';
 import {
   BLOCKING_PRESETS,
@@ -114,6 +133,7 @@ const BOUNDS_KEY = 'stage-os-bounds-v1';
 const DESKTOP_THEME_KEY = 'stage-os-theme-v1';
 const STAGE_VIEW_KEY = 'stage-os-view-prefs-v1';
 const BLOCKING_CUSTOM_KEY = 'stage-os-blocking-v1';
+const ROOM_PREFS_KEY = 'stage-os-room-prefs-v1';
 const GRID_SIZE = 24;
 
 function getStageBackgroundStyle(preset: StageBgPreset, customBg: string): React.CSSProperties {
@@ -162,14 +182,14 @@ const DEFAULT_THEME: DesktopThemeState = {
 };
 
 function computeTiled(windows: WindowRuntime[], width: number, height: number): Record<string, WindowBounds> {
-  const startX = width > 820 ? 92 : 16;
-  const availW = Math.max(320, width - startX - 18);
-  const availH = Math.max(260, height - 32);
-  const cols = windows.length <= 1 ? 1 : 2;
+  const startX = width > 820 ? 92 : 14;
+  const availW = Math.max(260, width - startX - 16);
+  const availH = Math.max(240, height - 28);
+  const cols = windows.length <= 1 || availW < 560 ? 1 : 2;
   const rows = Math.max(1, Math.ceil(windows.length / cols));
-  const gap = 14;
-  const winW = Math.max(290, Math.floor((availW - gap * (cols - 1)) / cols));
-  const winH = Math.max(240, Math.floor((availH - gap * (rows - 1)) / rows));
+  const gap = 12;
+  const winW = Math.max(240, Math.floor((availW - gap * (cols - 1)) / cols));
+  const winH = Math.max(210, Math.floor((availH - gap * (rows - 1)) / rows));
 
   const map: Record<string, WindowBounds> = {};
   windows.forEach((win, i) => {
@@ -195,6 +215,7 @@ interface DesktopOsViewProps {
   characters: RigForgeCharacter[];
   events: StageEvent[];
   activeBroadcast: string;
+  privateBroadcast: string;
   themeMode: 'light' | 'dark';
   services: LocalServicesConfig;
   isDispatching: boolean;
@@ -203,6 +224,7 @@ interface DesktopOsViewProps {
     text: string,
     mode: 'prompt' | 'broadcast',
     targetWindowId: 'all' | string,
+    roomId?: 'stage' | 'private',
   ) => Promise<
     Array<{
       windowId: string;
@@ -212,6 +234,7 @@ interface DesktopOsViewProps {
       text: string;
     }>
   >;
+  onMoveWindowToRoom: (windowId: string, targetRoom: 'stage' | 'private') => void;
   onToggleMute: (windowId: string) => void;
   onSpeak: (
     windowId: string,
@@ -222,14 +245,19 @@ interface DesktopOsViewProps {
   onSpeakAll: (spatialByWindow?: Record<string, { pan: number; gain: number }>) => void;
   onStopAllSpeech: () => void;
   onRemoveWindow: (windowId: string) => void;
-  onMountCharacter: (characterId: string) => void;
+  onMountCharacter: (characterId: string, roomId?: 'stage' | 'private') => void;
   onUpdateCharacter: (char: RigForgeCharacter) => void;
   onRestoreDefaults: () => void;
   onClearBroadcast: () => void;
+  onClearPrivateBroadcast: () => void;
   onNavigateTab: (tab: 'rigforge' | 'mcp' | 'architecture') => void;
   memories: StageMemoryDigest[];
   openMenuRequest: { tab: 'memory' | 'scenes' | 'stage'; nonce: number } | null;
-  onSaveSessionMemory: (title?: string, clearAfterSave?: boolean) => StageMemoryDigest;
+  onSaveSessionMemory: (
+    title?: string,
+    clearAfterSave?: boolean,
+    roomId?: 'stage' | 'private',
+  ) => StageMemoryDigest;
   onToggleMemoryEnabled: (id: string) => void;
   onDeleteMemory: (id: string) => void;
   onImportMemories: (digests: StageMemoryDigest[]) => void;
@@ -243,11 +271,13 @@ export function DesktopOsView({
   characters,
   events,
   activeBroadcast,
+  privateBroadcast,
   themeMode,
   services,
   isDispatching,
   onToggleThemeMode,
   onDispatchPrompt,
+  onMoveWindowToRoom,
   onToggleMute,
   onSpeak,
   onSpeakAll,
@@ -257,6 +287,7 @@ export function DesktopOsView({
   onUpdateCharacter,
   onRestoreDefaults,
   onClearBroadcast,
+  onClearPrivateBroadcast,
   onNavigateTab,
   memories,
   openMenuRequest,
@@ -266,11 +297,81 @@ export function DesktopOsView({
   onImportMemories,
   onClearMemories,
 }: DesktopOsViewProps) {
+  const splitContainerRef = useRef<HTMLDivElement | null>(null);
   const desktopRef = useRef<HTMLDivElement | null>(null);
   const customBgFileRef = useRef<HTMLInputElement | null>(null);
   const memoryFileRef = useRef<HTMLInputElement | null>(null);
   const sceneFileRef = useRef<HTMLInputElement | null>(null);
   const zCounterRef = useRef(40);
+  const stageWindows = filterWindowsByRoom(windows, 'stage');
+  const privateWindows = filterWindowsByRoom(windows, 'private');
+  const stageEvents = filterEventsByRoom(events, 'stage');
+  const roomCounts = getRoomCounts(windows);
+
+  const [roomLayout, setRoomLayout] = useState<RoomLayoutMode>(() => {
+    try {
+      const raw = localStorage.getItem(ROOM_PREFS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { layout?: RoomLayoutMode };
+        if (parsed.layout === 'stage' || parsed.layout === 'split' || parsed.layout === 'private') {
+          return parsed.layout;
+        }
+      }
+    } catch {
+      // ignore
+    }
+    return 'stage';
+  });
+  const [splitRatio, setSplitRatio] = useState<number>(() => {
+    try {
+      const raw = localStorage.getItem(ROOM_PREFS_KEY);
+      if (raw) {
+        const parsed = JSON.parse(raw) as { ratio?: number };
+        if (typeof parsed.ratio === 'number') return clampSplitRatio(parsed.ratio);
+      }
+    } catch {
+      // ignore
+    }
+    return DEFAULT_SPLIT_RATIO;
+  });
+  const [stageBusMuted, setStageBusMuted] = useState(false);
+  const [privateBusMuted, setPrivateBusMuted] = useState(false);
+  const [isResizingSplit, setIsResizingSplit] = useState(false);
+
+  const [webmMode, setWebmMode] = useState<WebmCaptureMode>('canvas');
+  const [isRecordingWebm, setIsRecordingWebm] = useState(false);
+  const [webmElapsedMs, setWebmElapsedMs] = useState(0);
+  const [webmFeedback, setWebmFeedback] = useState('');
+  const [webmError, setWebmError] = useState('');
+  const webmRecorderRef = useRef<WebmRecorderHandle | null>(null);
+  const webmStartedAtRef = useRef<number>(0);
+  const canvasFrameStateRef = useRef<{
+    stageBg: string;
+    viewportW: number;
+    viewportH: number;
+    tiles: Array<{
+      windowId: string;
+      name: string;
+      roleLabel: string;
+      avatarUrl: string;
+      accentHex: string;
+      bgHex: string;
+      x: number;
+      y: number;
+      w: number;
+      h: number;
+      speaking: boolean;
+      camera: 'normal' | 'spotlight' | 'dimmed';
+      mouthOpen: number;
+    }>;
+    caption: { speaker: string; text: string; accentHex: string } | null;
+  }>({
+    stageBg: 'dim-studio',
+    viewportW: 1020,
+    viewportH: 640,
+    tiles: [],
+    caption: null,
+  });
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuTab, setMenuTab] = useState<'stage' | 'memory' | 'scenes' | 'add' | 'themes' | 'models' | 'servers'>('stage');
   const [memoryTitleDraft, setMemoryTitleDraft] = useState('');
@@ -327,6 +428,135 @@ export function DesktopOsView({
       // ignore quota errors
     }
   }, [scenes]);
+
+  useEffect(() => {
+    try {
+      localStorage.setItem(ROOM_PREFS_KEY, JSON.stringify({ layout: roomLayout, ratio: splitRatio }));
+    } catch {
+      // ignore
+    }
+  }, [roomLayout, splitRatio]);
+
+  useEffect(() => {
+    setRoomAudioMuted('stage', stageBusMuted);
+  }, [stageBusMuted]);
+
+  useEffect(() => {
+    setRoomAudioMuted('private', privateBusMuted);
+  }, [privateBusMuted]);
+
+  useEffect(() => {
+    if (!isRecordingWebm) return;
+    const id = window.setInterval(() => {
+      setWebmElapsedMs(Math.max(0, Date.now() - webmStartedAtRef.current));
+    }, 250);
+    return () => window.clearInterval(id);
+  }, [isRecordingWebm]);
+
+  useEffect(() => {
+    return () => {
+      webmRecorderRef.current?.cancel();
+      webmRecorderRef.current = null;
+    };
+  }, []);
+
+  const startSplitResize = (e: ReactPointerEvent<HTMLDivElement>) => {
+    if (!splitContainerRef.current) return;
+    e.preventDefault();
+    setIsResizingSplit(true);
+    const rect = splitContainerRef.current.getBoundingClientRect();
+    const onMove = (ev: PointerEvent) => {
+      const nextRatio = clampSplitRatio((ev.clientX - rect.left) / Math.max(1, rect.width));
+      setSplitRatio(nextRatio);
+    };
+    const onUp = () => {
+      setIsResizingSplit(false);
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.requestAnimationFrame(() => {
+        const el = desktopRef.current;
+        if (!el) return;
+        el.scrollLeft = 0;
+        const dr = el.getBoundingClientRect();
+        if (dr.width < 120 || dr.height < 120) return;
+        if (viewMode === 'stage') {
+          const presetId =
+            activeBlocking === 'gallery' ||
+            activeBlocking === 'panel' ||
+            activeBlocking === 'director-center' ||
+            activeBlocking === 'one-on-one'
+              ? activeBlocking
+              : 'gallery';
+          applyRectMapWithSpatial(computeBlockingLayout(presetId, getBlockingTiles(), { width: dr.width, height: dr.height }, focusedId), { width: dr.width, height: dr.height });
+        } else {
+          setBoundsMap((prev) => ({ ...prev, ...computeTiled(stageWindows, dr.width, dr.height) }));
+        }
+      });
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+  };
+
+  const downloadBlobFile = (blob: Blob, filename: string) => {
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = filename;
+    a.click();
+    window.setTimeout(() => URL.revokeObjectURL(url), 1000);
+  };
+
+  const startWebmRecording = async () => {
+    if (isRecordingWebm) return;
+    setWebmError('');
+    setWebmFeedback('');
+    try {
+      const handle = await startStageWebmRecording({
+        mode: webmMode,
+        getFrame: () => canvasFrameStateRef.current,
+        getAudioStream: () => getStageAudioRecordStream(),
+        onUnexpectedStop: () => {
+          setIsRecordingWebm(false);
+          setWebmElapsedMs(0);
+          webmRecorderRef.current = null;
+          setWebmFeedback('Tab capture stopped.');
+        },
+      });
+      webmRecorderRef.current = handle;
+      webmStartedAtRef.current = Date.now();
+      setWebmElapsedMs(0);
+      setIsRecordingWebm(true);
+      setWebmFeedback(
+        handle.mode === 'canvas'
+          ? 'Recording Main Stage canvas (.webm)…'
+          : 'Recording selected tab (.webm)…',
+      );
+      if (handle.mode === 'canvas' && viewMode !== 'stage') {
+        setViewMode('stage');
+      }
+    } catch (err) {
+      setWebmError(err instanceof Error ? err.message : 'Unable to start WebM recording.');
+    }
+  };
+
+  const stopWebmRecording = async () => {
+    const handle = webmRecorderRef.current;
+    if (!handle) return;
+    webmRecorderRef.current = null;
+    try {
+      const result = await handle.stop();
+      setIsRecordingWebm(false);
+      setWebmElapsedMs(0);
+      const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+      const filename = `stage-${result.mode}-${stamp}.webm`;
+      downloadBlobFile(result.blob, filename);
+      setWebmFeedback(`Saved ${filename} (${formatSceneTime(result.durationMs)})`);
+    } catch (err) {
+      setIsRecordingWebm(false);
+      setWebmElapsedMs(0);
+      setWebmError(err instanceof Error ? err.message : 'Failed to finalize WebM video.');
+    }
+  };
 
   useEffect(() => {
     if (!isRecordingScene) return;
@@ -491,7 +721,7 @@ export function DesktopOsView({
             updatedAt: Date.now(),
           });
         } else if (ev.type === 'speech') {
-          const win = windows.find((w) => w.windowId === ev.windowId);
+          const win = stageWindows.find((w) => w.windowId === ev.windowId);
           setLiveCaption({
             windowId: ev.windowId,
             speakerName: ev.speakerName,
@@ -902,8 +1132,8 @@ export function DesktopOsView({
 
   const tileAll = () => {
     const rect = desktopRef.current?.getBoundingClientRect() ?? { width: 1200, height: 680 };
-    const next = computeTiled(windows, rect.width, rect.height);
-    setBoundsMap(next);
+    const next = computeTiled(stageWindows, rect.width, rect.height);
+    setBoundsMap((prev) => ({ ...prev, ...next }));
   };
 
   const updateBoundFlag = (windowId: string, patch: Partial<WindowBounds>) => {
@@ -997,11 +1227,11 @@ export function DesktopOsView({
   };
 
   const charById = new Map(characters.map((c) => [c.id, c]));
-  const totalTokens = events.reduce((acc, ev) => acc + Math.max(4, Math.round(ev.text.length / 4)), 0);
-  const visibleCount = windows.filter((w) => !boundsMap[w.windowId]?.minimized).length;
+  const totalTokens = stageEvents.reduce((acc, ev) => acc + Math.max(4, Math.round(ev.text.length / 4)), 0);
+  const visibleCount = stageWindows.filter((w) => !boundsMap[w.windowId]?.minimized).length;
 
   const getBlockingTiles = () =>
-    windows.map((win) => {
+    stageWindows.map((win) => {
       const char = charById.get(win.characterId);
       return {
         windowId: win.windowId,
@@ -1036,6 +1266,37 @@ export function DesktopOsView({
     });
   };
 
+  useEffect(() => {
+    if (roomLayout === 'private') return;
+    const raf = window.requestAnimationFrame(() => {
+      const el = desktopRef.current;
+      if (!el) return;
+      el.scrollLeft = 0;
+      const rect = el.getBoundingClientRect();
+      if (rect.width < 120 || rect.height < 120) return;
+      if (viewMode === 'stage') {
+        const presetId =
+          activeBlocking === 'gallery' ||
+          activeBlocking === 'panel' ||
+          activeBlocking === 'director-center' ||
+          activeBlocking === 'one-on-one'
+            ? activeBlocking
+            : 'gallery';
+        const layout = computeBlockingLayout(
+          presetId,
+          getBlockingTiles(),
+          { width: rect.width, height: rect.height },
+          focusedId,
+        );
+        applyRectMapWithSpatial(layout, { width: rect.width, height: rect.height });
+      } else {
+        const next = computeTiled(stageWindows, rect.width, rect.height);
+        setBoundsMap((prev) => ({ ...prev, ...next }));
+      }
+    });
+    return () => window.cancelAnimationFrame(raf);
+  }, [roomLayout, viewMode]);
+
   const applyBlockingPreset = (preset: BlockingPresetId) => {
     const rect = desktopRef.current?.getBoundingClientRect();
     const captionReserve =
@@ -1057,7 +1318,7 @@ export function DesktopOsView({
     const slots = normalizeTileBounds(
       boundsMap,
       vp,
-      windows.map((w) => w.windowId),
+      stageWindows.map((w) => w.windowId),
     );
     const created: CustomBlockingPreset = {
       id: `custom-${Date.now().toString(36)}`,
@@ -1113,7 +1374,7 @@ export function DesktopOsView({
         speechQueueRef.current = rest;
         setSpeechQueue(rest);
 
-        const win = windows.find((w) => w.windowId === next.windowId);
+        const win = stageWindows.find((w) => w.windowId === next.windowId);
         const char = win ? charById.get(win.characterId) : null;
         if (!win || !char || win.muted) continue;
 
@@ -1153,7 +1414,7 @@ export function DesktopOsView({
     };
 
     if (turnMode === 'queue') {
-      const alreadySpeaking = windows.some((w) => w.speaking && !w.muted);
+      const alreadySpeaking = stageWindows.some((w) => w.speaking && !w.muted);
       if (queueRunningRef.current || alreadySpeaking) {
         const nextQueue = enqueueSpeaker(speechQueueRef.current, item);
         speechQueueRef.current = nextQueue;
@@ -1194,9 +1455,9 @@ export function DesktopOsView({
     const candidates: SpeechQueueItem[] = (
       items
         ? items
-        : windows.map((win) => {
+        : stageWindows.map((win) => {
             const char = charById.get(win.characterId);
-            const latest = [...events]
+            const latest = [...stageEvents]
               .reverse()
               .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
             return {
@@ -1208,7 +1469,7 @@ export function DesktopOsView({
           })
     )
       .filter((entry) => {
-        const win = windows.find((w) => w.windowId === entry.windowId);
+        const win = stageWindows.find((w) => w.windowId === entry.windowId);
         return Boolean(win && !win.muted);
       })
       .map((entry, idx) => {
@@ -1242,7 +1503,7 @@ export function DesktopOsView({
       spatialMap[c.windowId] = { pan: c.pan, gain: c.gain };
     });
     const lead = candidates.find((c) => c.role === 'director') ?? candidates[0];
-    const leadWin = windows.find((w) => w.windowId === lead.windowId);
+    const leadWin = stageWindows.find((w) => w.windowId === lead.windowId);
     const leadChar = leadWin ? charById.get(leadWin.characterId) : null;
     setLiveCaption({
       windowId: lead.windowId,
@@ -1287,7 +1548,7 @@ export function DesktopOsView({
       updatedAt: Date.now(),
     });
     recordSceneEvent({ type: 'broadcast', text: clean });
-    const replies = await onDispatchPrompt(clean, mode, target);
+    const replies = await onDispatchPrompt(clean, mode, target, 'stage');
     if (viewMode === 'stage' && replies.length > 0) {
       triggerStageBatchSpeech(replies);
     }
@@ -1428,21 +1689,160 @@ export function DesktopOsView({
     } bg-white dark:bg-[#161b22] shadow-lg`;
   };
 
+  // Sync live Main Stage snapshot for the offscreen Canvas WebM compositor (never includes Private Crew)
+  {
+    const dirWin = stageWindows.find((w) => charById.get(w.characterId)?.role === 'director');
+    const speakingIds = stageWindows.filter((w) => w.speaking && !w.muted).map((w) => w.windowId);
+    const activeSpot = resolveSpotlightWindowId({
+      enabled: spotlightEnabled,
+      pinnedWindowId: pinnedSpotlightId,
+      speakingWindowIds: speakingIds,
+      directorWindowId: dirWin?.windowId ?? null,
+    });
+    canvasFrameStateRef.current = {
+      stageBg,
+      viewportW: Math.max(320, stageSize.width || 1020),
+      viewportH: Math.max(240, stageSize.height || 640),
+      tiles: stageWindows.map((w, idx) => {
+        const c = charById.get(w.characterId);
+        const b = boundsMap[w.windowId] ?? {
+          x: 92 + (idx % 2) * 440,
+          y: 16 + Math.floor(idx / 2) * 280,
+          w: 400,
+          h: 260,
+        };
+        const amp = w.speaking && !w.muted ? getAgentAmplitude(w.windowId) : 0;
+        return {
+          windowId: w.windowId,
+          name: c?.name ?? 'Agent',
+          roleLabel: `${c?.role === 'director' ? 'Director' : 'Friendbot'} · ${c?.model.modelClass ?? ''}`,
+          avatarUrl: c?.appearance.avatarUrl ?? '',
+          accentHex: c?.appearance.habitat?.accentHex ?? '#60a5fa',
+          bgHex: '#0f172a',
+          x: b.x,
+          y: b.y,
+          w: b.w,
+          h: b.h,
+          speaking: w.speaking && !w.muted,
+          camera: getTileCameraState(w.windowId, activeSpot),
+          mouthOpen: w.speaking && !w.muted ? Math.max(0.22, Math.min(1, 0.35 + amp * 1.1)) : 0.08,
+        };
+      }),
+      caption:
+        captionsEnabled && liveCaption
+          ? {
+              speaker: liveCaption.speakerName,
+              text: liveCaption.text,
+              accentHex: liveCaption.accentHex,
+            }
+          : null,
+    };
+  }
+
   return (
     <div
       data-os-style={osTheme.style}
       className="relative flex h-[calc(100vh-3.5rem)] w-full flex-col overflow-hidden"
       style={{ '--os-accent': osTheme.accent } as React.CSSProperties}
     >
-      {/* Desktop Surface */}
+      {/* Slim Room Channel Switcher Bar (keeps Stage Mode taskbar exact-fit) */}
+      <div
+        data-testid="room-switcher-bar"
+        className="flex h-8 shrink-0 items-center justify-between gap-2 border-b border-slate-300 bg-slate-100/95 px-2.5 text-[11px] dark:border-slate-800 dark:bg-[#090d14]"
+      >
+        <div className="flex items-center gap-1">
+          {([
+            { id: 'stage', label: `Main Stage (${roomCounts.stage})` },
+            { id: 'split', label: 'Split' },
+            { id: 'private', label: `Private (${roomCounts.private})` },
+          ] as const).map((item) => {
+            const active = roomLayout === item.id;
+            return (
+              <button
+                key={item.id}
+                type="button"
+                data-testid={`room-mode-${item.id}`}
+                aria-pressed={active}
+                onClick={() => setRoomLayout(item.id)}
+                className={`inline-flex h-6 items-center gap-1 rounded px-2 font-semibold transition-colors ${
+                  active
+                    ? item.id === 'private'
+                      ? 'bg-amber-600 text-white'
+                      : 'bg-slate-900 text-white dark:bg-blue-600'
+                    : 'text-slate-600 hover:bg-slate-200 dark:text-slate-400 dark:hover:bg-slate-800 dark:hover:text-slate-200'
+                }`}
+              >
+                {item.id === 'split' && <Columns2 className="h-3 w-3" aria-hidden="true" />}
+                {item.label}
+              </button>
+            );
+          })}
+          {roomLayout === 'split' && (
+            <span className="ml-1 hidden font-mono text-[10px] text-slate-500 sm:inline">
+              {Math.round(splitRatio * 100)}/{Math.round((1 - splitRatio) * 100)}
+            </span>
+          )}
+        </div>
+        <div className="flex items-center gap-2">
+          {isRecordingWebm && (
+            <button
+              type="button"
+              data-testid="room-bar-webm-stop"
+              onClick={() => void stopWebmRecording()}
+              className="inline-flex h-6 items-center gap-1 rounded border border-rose-500/60 bg-rose-500/20 px-2 font-mono text-[10px] font-semibold text-rose-600 hover:bg-rose-500/30 dark:text-rose-300"
+            >
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-rose-500" aria-hidden="true" />
+              WEBM {formatSceneTime(webmElapsedMs)} · Stop
+            </button>
+          )}
+          {(roomLayout === 'split' || roomCounts.private > 0) && (
+            <button
+              type="button"
+              data-testid="stage-bus-mute-btn"
+              aria-pressed={stageBusMuted}
+              onClick={() => setStageBusMuted((m) => !m)}
+              title={stageBusMuted ? 'Unmute Main Stage audio bus' : 'Mute Main Stage audio bus'}
+              className={`inline-flex h-6 items-center gap-1 rounded border px-2 text-[10px] font-medium transition-colors ${
+                stageBusMuted
+                  ? 'border-rose-500/50 bg-rose-500/15 text-rose-600 dark:text-rose-300'
+                  : 'border-slate-300 bg-white text-slate-600 hover:text-slate-900 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300 dark:hover:text-white'
+              }`}
+            >
+              {stageBusMuted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+              {stageBusMuted ? 'Stage Muted' : 'Stage Bus'}
+            </button>
+          )}
+        </div>
+      </div>
+
+      {/* Dual-Room Workspace Container */}
+      <div
+        ref={splitContainerRef}
+        className={`relative flex min-h-0 flex-1 overflow-hidden ${isResizingSplit ? 'select-none' : ''}`}
+      >
+      {/* Desktop Surface (Main Stage Channel) */}
       <div
         ref={desktopRef}
+        data-testid="main-stage-room"
         onPointerDown={(e) => {
           if (!(e.target as HTMLElement).closest('[data-command-menu]') && !(e.target as HTMLElement).closest('[data-start-btn]')) {
             setMenuOpen(false);
           }
         }}
-        className={`relative flex-1 overflow-y-auto md:overflow-hidden ${
+        style={{
+          ...(roomLayout === 'split' ? { width: `${splitRatio * 100}%`, flexShrink: 0 } : undefined),
+          ...(osTheme.bgImage
+            ? { backgroundImage: `url("${osTheme.bgImage}")`, backgroundSize: 'cover', backgroundPosition: 'center' }
+            : !isRetro && !isTerminal && themeMode === 'dark'
+              ? {
+                  backgroundImage:
+                    'radial-gradient(circle at 18% 18%, rgba(59,130,246,0.14), transparent 45%), radial-gradient(circle at 82% 76%, rgba(16,185,129,0.08), transparent 40%)',
+                }
+              : undefined),
+        }}
+        className={`relative min-w-0 overflow-y-auto md:overflow-hidden ${
+          roomLayout === 'private' ? 'hidden' : roomLayout === 'split' ? 'h-full' : 'flex-1'
+        } ${
           isTerminal
             ? 'bg-[#040805]'
             : isRetro && themeMode === 'light'
@@ -1451,16 +1851,6 @@ export function DesktopOsView({
                 ? 'bg-[#0B0F14]'
                 : 'bg-[#DCE6F2]'
         }`}
-        style={
-          osTheme.bgImage
-            ? { backgroundImage: `url("${osTheme.bgImage}")`, backgroundSize: 'cover', backgroundPosition: 'center' }
-            : !isRetro && !isTerminal && themeMode === 'dark'
-              ? {
-                  backgroundImage:
-                    'radial-gradient(circle at 18% 18%, rgba(59,130,246,0.14), transparent 45%), radial-gradient(circle at 82% 76%, rgba(16,185,129,0.08), transparent 40%)',
-                }
-              : undefined
-        }
       >
         {/* Snap-to-grid subtle guide */}
         {osTheme.snapGrid && (
@@ -1537,13 +1927,13 @@ export function DesktopOsView({
               : 'relative flex flex-col gap-3 p-3 pb-16 transition-opacity duration-200 md:block md:h-full md:p-0 opacity-100'
           }
         >
-          {windows.map((win) => {
+          {stageWindows.map((win) => {
             const char = charById.get(win.characterId);
             const b = boundsMap[win.windowId];
             if (!char || !b || b.minimized) return null;
 
             const isFocused = focusedId === win.windowId;
-            const winEvents = events.filter(
+            const winEvents = stageEvents.filter(
               (ev) =>
                 ev.kind === 'director_broadcast' ||
                 (ev.kind === 'user_prompt' && (ev.target === 'all' || ev.target === win.windowId)) ||
@@ -1596,6 +1986,16 @@ export function DesktopOsView({
                   </div>
 
                   <div className="flex shrink-0 items-center gap-0.5">
+                    <button
+                      type="button"
+                      data-testid={`move-to-private-${char.name.toLowerCase()}`}
+                      onClick={() => onMoveWindowToRoom(win.windowId, 'private')}
+                      title={`Move ${char.name} to Private Crew`}
+                      aria-label={`Move ${char.name} to Private Crew`}
+                      className="flex h-6 w-6 items-center justify-center rounded text-amber-500 hover:bg-amber-500/15"
+                    >
+                      <ArrowRightToLine className="h-3.5 w-3.5" />
+                    </button>
                     <button
                       type="button"
                       onClick={() => onToggleMute(win.windowId)}
@@ -1846,7 +2246,7 @@ export function DesktopOsView({
                     className="h-8 rounded-lg border border-slate-700 bg-slate-900 px-2 text-[11px] text-slate-100"
                   >
                     <option value="all">All Agents</option>
-                    {windows.map((w) => {
+                    {stageWindows.map((w) => {
                       const c = charById.get(w.characterId);
                       return c ? (
                         <option key={w.windowId} value={w.windowId}>
@@ -1909,9 +2309,9 @@ export function DesktopOsView({
 
             {/* Main Stage Avatar Grid Area */}
             <div className="relative min-h-0 flex-1 overflow-y-auto md:overflow-hidden">
-              {windows.length === 0 ? (
+              {stageWindows.length === 0 ? (
                 <div className="flex h-full flex-col items-center justify-center gap-3 p-6 text-center text-slate-300">
-                  <p className="text-sm font-medium">No agents currently mounted on stage.</p>
+                  <p className="text-sm font-medium">No agents currently on Main Stage.</p>
                   <button
                     type="button"
                     onClick={() => setViewMode('text')}
@@ -1921,13 +2321,13 @@ export function DesktopOsView({
                   </button>
                 </div>
               ) : (
-                <div className="relative flex flex-col gap-3 p-3 pb-16 md:block md:h-full md:p-0">
+                <div className="relative flex flex-col gap-3 p-3 pb-16 md:block md:h-full md:px-0 md:pb-2 md:pt-1">
                   {(() => {
-                    const directorWin = windows.find((w) => charById.get(w.characterId)?.role === 'director');
-                    const speakingIds = windows.filter((w) => w.speaking && !w.muted).map((w) => w.windowId);
+                    const directorWin = stageWindows.find((w) => charById.get(w.characterId)?.role === 'director');
+                    const speakingIds = stageWindows.filter((w) => w.speaking && !w.muted).map((w) => w.windowId);
                     const directorSpeaking =
                       duckingEnabled &&
-                      windows.some((w) => {
+                      stageWindows.some((w) => {
                         const c = charById.get(w.characterId);
                         return c?.role === 'director' && w.speaking && !w.muted;
                       });
@@ -1938,7 +2338,7 @@ export function DesktopOsView({
                       directorWindowId: directorWin?.windowId ?? null,
                     });
 
-                    return windows.map((win, idx) => {
+                    return stageWindows.map((win, idx) => {
                       const char = charById.get(win.characterId);
                       if (!char) return null;
                       const fallbackSlot = {
@@ -1956,7 +2356,7 @@ export function DesktopOsView({
                       const isDucked =
                         directorSpeaking && char.role !== 'director' && win.speaking && !win.muted;
                       const cameraState = getTileCameraState(win.windowId, activeSpotlightId);
-                      const latestSpeech = [...events]
+                      const latestSpeech = [...stageEvents]
                         .reverse()
                         .find((ev) => ev.kind === 'agent_output' && ev.sourceWindowId === win.windowId);
 
@@ -1999,8 +2399,8 @@ export function DesktopOsView({
               )}
             </div>
 
-            {/* Docked Scene Recorder / Replay Transport Strip (independent of captions) */}
-            {(isRecordingScene || replayScene) && (
+            {/* Docked Scene Recorder / Replay / WebM Transport Strip (independent of captions) */}
+            {(isRecordingScene || replayScene || isRecordingWebm) && (
               <div
                 data-testid="stage-scene-bar"
                 role="region"
@@ -2015,14 +2415,42 @@ export function DesktopOsView({
                       <span>{formatSceneTime(recElapsedMs)}</span>
                       <span className="text-slate-500">· {recEventCount} events</span>
                     </div>
+                    <div className="flex items-center gap-2">
+                      {isRecordingWebm && (
+                        <button
+                          type="button"
+                          onClick={() => void stopWebmRecording()}
+                          className="inline-flex items-center gap-1 rounded border border-rose-500/50 bg-rose-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold text-rose-200 hover:bg-rose-500/30"
+                        >
+                          WEBM {formatSceneTime(webmElapsedMs)} · Stop
+                        </button>
+                      )}
+                      <button
+                        type="button"
+                        data-testid="stage-scene-stop-btn"
+                        onClick={stopSceneRecording}
+                        className="inline-flex items-center gap-1 rounded border border-rose-500/60 bg-rose-500/20 px-2.5 py-0.5 font-semibold text-rose-200 hover:bg-rose-500/30"
+                      >
+                        <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
+                        Stop &amp; Save
+                      </button>
+                    </div>
+                  </>
+                ) : isRecordingWebm && !replayScene ? (
+                  <>
+                    <div className="flex items-center gap-2 font-mono">
+                      <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" aria-hidden="true" />
+                      <span className="font-semibold text-rose-400">WEBM REC</span>
+                      <span>{formatSceneTime(webmElapsedMs)}</span>
+                      <span className="text-slate-500">· {webmMode === 'canvas' ? 'Canvas' : 'Tab'}</span>
+                    </div>
                     <button
                       type="button"
-                      data-testid="stage-scene-stop-btn"
-                      onClick={stopSceneRecording}
+                      onClick={() => void stopWebmRecording()}
                       className="inline-flex items-center gap-1 rounded border border-rose-500/60 bg-rose-500/20 px-2.5 py-0.5 font-semibold text-rose-200 hover:bg-rose-500/30"
                     >
                       <Square className="h-2.5 w-2.5 fill-current" aria-hidden="true" />
-                      Stop &amp; Save
+                      Stop &amp; Download
                     </button>
                   </>
                 ) : replayScene ? (
@@ -2056,7 +2484,7 @@ export function DesktopOsView({
                       type="range"
                       min={0}
                       max={replayScene.durationMs}
-                      step={100}
+                      step={10}
                       value={replayTimeMs}
                       onChange={(e) => scrubSceneReplay(Number(e.target.value))}
                       aria-label="Replay timeline scrubber"
@@ -2112,7 +2540,7 @@ export function DesktopOsView({
                     </div>
                     <div className="flex shrink-0 items-center gap-2 text-[11px] font-mono tabular-nums text-slate-400">
                       {formatted?.queueNote && <span>{formatted.queueNote}</span>}
-                      {(speechQueue.length > 0 || windows.some((w) => w.speaking)) && (
+                      {(speechQueue.length > 0 || stageWindows.some((w) => w.speaking)) && (
                         <button
                           type="button"
                           onClick={clearQueueAndStop}
@@ -2323,6 +2751,7 @@ export function DesktopOsView({
             )}
           </div>
         )}
+      </div>
 
         {/* Command Center Start Menu */}
         {menuOpen && (
@@ -2671,6 +3100,93 @@ export function DesktopOsView({
 
               {menuTab === 'scenes' && (
                 <div className="space-y-3" data-testid="scenes-panel">
+                  {/* Tier 2 WebM Video Recorder */}
+                  <div
+                    data-testid="webm-recorder-card"
+                    className="space-y-2 rounded-lg border border-blue-500/30 bg-blue-500/5 p-3 dark:border-blue-500/30 dark:bg-blue-950/20"
+                  >
+                    <div className="flex items-center justify-between gap-2">
+                      <p className="font-semibold text-slate-800 dark:text-slate-100">
+                        WebM Video Recorder
+                      </p>
+                      {isRecordingWebm && (
+                        <span className="inline-flex items-center gap-1.5 font-mono text-[10px] font-semibold text-rose-500">
+                          <span className="h-2 w-2 animate-pulse rounded-full bg-rose-500" />
+                          {formatSceneTime(webmElapsedMs)}
+                        </span>
+                      )}
+                    </div>
+                    <div className="flex items-center gap-1.5">
+                      <button
+                        type="button"
+                        data-testid="webm-mode-canvas"
+                        disabled={isRecordingWebm}
+                        aria-pressed={webmMode === 'canvas'}
+                        onClick={() => setWebmMode('canvas')}
+                        className={`flex-1 rounded border px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
+                          webmMode === 'canvas'
+                            ? 'border-blue-500 bg-blue-600 text-white'
+                            : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                        }`}
+                      >
+                        Canvas (Main Stage)
+                      </button>
+                      <button
+                        type="button"
+                        data-testid="webm-mode-tab"
+                        disabled={isRecordingWebm}
+                        aria-pressed={webmMode === 'tab'}
+                        onClick={() => setWebmMode('tab')}
+                        className={`flex-1 rounded border px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
+                          webmMode === 'tab'
+                            ? 'border-blue-500 bg-blue-600 text-white'
+                            : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                        }`}
+                      >
+                        Tab Capture
+                      </button>
+                    </div>
+                    <p className="text-[10px] leading-relaxed text-slate-500 dark:text-slate-400">
+                      {webmMode === 'canvas'
+                        ? 'Records Main Stage only at 1280×720, even while chatting in Private Crew.'
+                        : 'Uses browser tab sharing (getDisplayMedia) if permitted by your browser.'}{' '}
+                      Kokoro Web Audio is captured; browser fallback TTS is excluded.
+                    </p>
+                    <div className="flex items-center justify-end gap-2">
+                      {!isRecordingWebm ? (
+                        <button
+                          type="button"
+                          data-testid="webm-record-btn"
+                          onClick={() => void startWebmRecording()}
+                          className="inline-flex items-center gap-1.5 rounded-md bg-blue-600 px-3 py-1.5 font-semibold text-white hover:bg-blue-500"
+                        >
+                          <Video className="h-3.5 w-3.5" />
+                          Record WebM
+                        </button>
+                      ) : (
+                        <button
+                          type="button"
+                          data-testid="webm-stop-btn"
+                          onClick={() => void stopWebmRecording()}
+                          className="inline-flex items-center gap-1.5 rounded-md border border-rose-500/60 bg-rose-500/15 px-3 py-1.5 font-semibold text-rose-600 hover:bg-rose-500/25 dark:text-rose-300"
+                        >
+                          <Square className="h-3 w-3 fill-current" />
+                          Stop &amp; Download .webm
+                        </button>
+                      )}
+                    </div>
+                    {webmError && (
+                      <p className="text-[11px] font-medium text-rose-500" role="alert">
+                        {webmError}
+                      </p>
+                    )}
+                    {webmFeedback && !webmError && (
+                      <p className="text-[11px] font-medium text-emerald-600 dark:text-emerald-400" role="status">
+                        {webmFeedback}
+                      </p>
+                    )}
+                  </div>
+
                   <div className="space-y-2 rounded-lg border border-slate-200 bg-slate-50/80 p-3 dark:border-slate-800 dark:bg-slate-900/60">
                     <div className="flex items-center justify-between gap-2">
                       <p className="font-semibold text-slate-800 dark:text-slate-100">
@@ -3086,6 +3602,44 @@ export function DesktopOsView({
             </div>
           </div>
         )}
+
+      {/* End Desktop Surface — optional resizable splitter + Private Crew */}
+      {roomLayout === 'split' && (
+        <div
+          role="separator"
+          aria-orientation="vertical"
+          aria-label="Resize Main Stage and Private Crew split"
+          data-testid="room-split-handle"
+          onPointerDown={startSplitResize}
+          onDoubleClick={() => setSplitRatio(DEFAULT_SPLIT_RATIO)}
+          title="Drag to resize · Double-click to reset 65/35"
+          className="group relative z-[850] flex w-1.5 shrink-0 cursor-col-resize items-center justify-center bg-slate-300 transition-colors hover:bg-amber-500 dark:bg-slate-800 dark:hover:bg-amber-500"
+        >
+          <span className="h-8 w-0.5 rounded-full bg-slate-500/60 group-hover:bg-white" />
+        </div>
+      )}
+
+      {(roomLayout === 'split' || roomLayout === 'private') && (
+        <div className="min-h-0 min-w-0 flex-1">
+          <PrivateCrewPanel
+            windows={privateWindows}
+            characters={characters}
+            events={events}
+            privateBroadcast={privateBroadcast}
+            privateBusMuted={privateBusMuted}
+            isDispatching={isDispatching}
+            onToggleBusMute={() => setPrivateBusMuted((m) => !m)}
+            onClearPrivateBroadcast={onClearPrivateBroadcast}
+            onDispatchPrivate={async (text, mode, target) => {
+              await onDispatchPrompt(text, mode, target, 'private');
+            }}
+            onPromoteToStage={(winId) => onMoveWindowToRoom(winId, 'stage')}
+            onToggleWindowMute={onToggleMute}
+            onRemoveWindow={onRemoveWindow}
+            onMountIntoPrivate={(charId) => onMountCharacter(charId, 'private')}
+          />
+        </div>
+      )}
       </div>
 
       {/* Taskbar & System Tray */}
@@ -3108,7 +3662,7 @@ export function DesktopOsView({
               : 'hidden min-w-0 flex-1 items-center gap-1.5 overflow-x-auto sm:flex'
           }
         >
-          {windows.map((win) => {
+          {stageWindows.map((win) => {
             const char = charById.get(win.characterId);
             const b = boundsMap[win.windowId];
             if (!char || !b) return null;
@@ -3308,7 +3862,7 @@ export function DesktopOsView({
 
         {/* System Tray */}
         <div className="hidden shrink-0 items-center gap-2.5 border-l border-slate-300 pl-3 font-mono text-[11px] tabular-nums text-slate-500 sm:flex dark:border-slate-800 dark:text-slate-400">
-          <span>{visibleCount}/{windows.length} Bots</span>
+          <span>{visibleCount}/{stageWindows.length} Bots</span>
           <span className={viewMode === 'stage' ? 'hidden 2xl:inline' : 'hidden xl:inline'} aria-hidden="true">|</span>
           <span className={viewMode === 'stage' ? 'hidden 2xl:inline' : 'hidden xl:inline'}>{totalTokens} tok</span>
           <span className={viewMode === 'stage' ? 'hidden 2xl:inline' : 'hidden lg:inline'} aria-hidden="true">|</span>

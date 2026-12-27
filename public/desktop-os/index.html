@@ -13,7 +13,23 @@
   </head>
   <body>
     <div id="os-root" class="os-root">
-      <!-- Customizable Desktop Surface -->
+      <!-- Slim Room Channel Switcher Bar -->
+      <div id="room-switcher-bar" class="room-switcher-bar" role="region" aria-label="Room channels">
+        <div class="room-switcher-left">
+          <button type="button" class="room-mode-btn active" data-room-mode="stage" aria-pressed="true">Main Stage (0)</button>
+          <button type="button" class="room-mode-btn" data-room-mode="split" aria-pressed="false">Split</button>
+          <button type="button" class="room-mode-btn" data-room-mode="private" aria-pressed="false">Private (0)</button>
+          <span id="room-split-readout" class="room-split-readout mono" hidden>65/35</span>
+        </div>
+        <div class="room-switcher-right">
+          <button type="button" id="room-bar-webm-stop" class="room-webm-stop-btn mono" hidden>● WEBM 00:00 · Stop</button>
+          <button type="button" id="stage-bus-mute-btn" class="room-bus-btn" aria-pressed="false" hidden>Stage Bus</button>
+        </div>
+      </div>
+
+      <!-- Dual-Room Workspace -->
+      <div id="dual-room-wrap" class="dual-room-wrap">
+      <!-- Customizable Desktop Surface (Main Stage Channel) -->
       <main id="desktop-surface" class="desktop-surface" aria-label="FriendBot OS Desktop">
         <div id="desktop-grid-overlay" class="desktop-grid-overlay" hidden></div>
         <div id="desktop-watermark" class="desktop-watermark" aria-hidden="true">
@@ -94,13 +110,22 @@
               </div>
               <button type="button" id="stage-scene-stop-btn" class="scene-stop-btn">■ Stop &amp; Save</button>
             </div>
+            <div id="stage-scene-webm-view" class="stage-scene-row" hidden>
+              <div class="scene-rec-meta mono">
+                <span class="scene-rec-dot" aria-hidden="true"></span>
+                <span class="scene-rec-label">WEBM REC</span>
+                <span id="stage-scene-webm-time">00:00</span>
+                <span id="stage-scene-webm-mode" class="muted">· Canvas</span>
+              </div>
+              <button type="button" id="stage-scene-webm-stop-btn" class="scene-stop-btn">■ Stop &amp; Download</button>
+            </div>
             <div id="stage-scene-replay-view" class="stage-scene-row" hidden>
               <div class="scene-replay-lead">
                 <button type="button" id="replay-play-toggle" class="scene-icon-btn" aria-label="Pause replay">❚❚</button>
                 <span id="replay-scene-title" class="scene-replay-title"></span>
                 <button type="button" id="replay-speed-toggle" class="scene-speed-btn mono">1×</button>
               </div>
-              <input type="range" id="replay-scrubber" class="scene-scrubber" min="0" max="1000" step="100" value="0" aria-label="Replay timeline scrubber" />
+              <input type="range" id="replay-scrubber" class="scene-scrubber" min="0" max="1000" step="10" value="0" aria-label="Replay timeline scrubber" />
               <div class="scene-replay-meta mono">
                 <span id="replay-time-readout">00:00 / 00:00</span>
                 <button type="button" id="replay-close-btn" class="icon-btn scene-close-btn" aria-label="Close replay bar">✕</button>
@@ -127,6 +152,60 @@
           <button type="button" id="broadcast-clear-btn" class="mini-btn">Clear</button>
         </div>
       </main>
+
+      <!-- Resizable Split Divider -->
+      <div
+        id="room-split-handle"
+        class="room-split-handle"
+        role="separator"
+        aria-orientation="vertical"
+        aria-label="Resize Main Stage and Private Crew split"
+        title="Drag to resize · Double-click to reset 65/35"
+        hidden
+      >
+        <span class="room-split-grip" aria-hidden="true"></span>
+      </div>
+
+      <!-- Isolated Private Crew Channel -->
+      <aside
+        id="private-crew-panel"
+        class="private-crew-panel"
+        aria-label="Private Crew broadcast zone"
+        hidden
+      >
+        <div class="private-head">
+          <div style="min-width:0">
+            <div class="private-title">Private Crew</div>
+            <div id="private-subtitle" class="private-sub">Isolated scratchpad · 0 bots</div>
+          </div>
+          <button type="button" id="private-bus-mute-btn" class="private-bus-btn" aria-pressed="false">Bus On</button>
+        </div>
+        <div id="private-broadcast-banner" class="private-broadcast-banner" hidden>
+          <span id="private-broadcast-text" class="private-broadcast-text"></span>
+          <button type="button" id="private-broadcast-clear" class="icon-btn" aria-label="Clear private cue">✕</button>
+        </div>
+        <div class="private-bots-section">
+          <div id="private-bots-strip" class="private-bots-strip"></div>
+          <div class="private-mount-row">
+            <select id="private-mount-select" class="field-input" aria-label="Choose bot for Private Crew"></select>
+            <button type="button" id="private-mount-btn" class="private-add-btn">Add Bot</button>
+          </div>
+        </div>
+        <div id="private-events-list" class="private-events-list"></div>
+        <form id="private-composer-form" class="private-composer">
+          <div class="private-composer-row">
+            <select id="private-target-select" class="private-target-select" aria-label="Private Crew target">
+              <option value="all">All Private</option>
+            </select>
+            <input type="text" id="private-prompt-input" class="private-input" placeholder="Message private crew…" aria-label="Message private crew" />
+          </div>
+          <div class="private-composer-actions">
+            <button type="button" id="private-cue-all-btn" class="private-add-btn">Cue All</button>
+            <button type="submit" id="private-send-btn" class="private-send-btn">Send</button>
+          </div>
+        </form>
+      </aside>
+      </div>
 
       <!-- Command Center (System Start Menu) -->
       <section
@@ -239,6 +318,26 @@
 
           <!-- Scene Recorder & Replay Tab -->
           <div class="tab-panel" data-menu-panel="scenes">
+            <div class="webm-box">
+              <div class="row between center gap-2">
+                <div class="field-label">WebM Video Recorder</div>
+                <span id="webm-panel-status" class="scene-panel-rec mono" hidden>● 00:00</span>
+              </div>
+              <div class="seg-row">
+                <button type="button" class="seg-btn active" id="webm-mode-canvas" aria-pressed="true">Canvas (Main Stage)</button>
+                <button type="button" class="seg-btn" id="webm-mode-tab" aria-pressed="false">Tab Capture</button>
+              </div>
+              <p class="muted small" style="margin:0" id="webm-mode-note">
+                Records Main Stage only at 1280×720, even while chatting in Private Crew. Kokoro Web Audio is captured; browser fallback TTS is excluded.
+              </p>
+              <div class="row gap-2" style="justify-content:flex-end">
+                <button type="button" id="webm-record-btn" class="primary-btn mini-btn-pad">Record WebM</button>
+                <button type="button" id="webm-stop-btn" class="scene-stop-btn" hidden>■ Stop &amp; Download .webm</button>
+              </div>
+              <p id="webm-feedback" class="memory-feedback" role="status" hidden></p>
+              <p id="webm-error" class="webm-error" role="alert" hidden></p>
+            </div>
+
             <div class="scene-box">
               <div class="row between center gap-2">
                 <div class="field-label">JSON Scene Recorder</div>

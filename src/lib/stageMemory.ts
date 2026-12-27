@@ -17,6 +17,7 @@ export interface StageMemoryDigest {
   cast: StageMemoryCastEntry[];
   eventCount: number;
   enabled: boolean;
+  roomId?: 'stage' | 'private';
 }
 
 const STOP_WORDS = new Set([
@@ -57,10 +58,13 @@ export function buildSessionDigest(params: {
   activeBroadcast: string;
   title?: string;
   now?: string;
+  roomId?: 'stage' | 'private';
 }): StageMemoryDigest {
-  const { events, characters, activeBroadcast, title, now } = params;
+  const { events, characters, activeBroadcast, title, now, roomId } = params;
+  const scopedRoom = roomId === 'private' ? 'private' : 'stage';
   const createdAt = now ?? new Date().toISOString();
-  const dialogueEvents = events.filter(
+  const roomEvents = events.filter((e) => (e.roomId === 'private' ? 'private' : 'stage') === scopedRoom);
+  const dialogueEvents = roomEvents.filter(
     (e) => e.kind === 'user_prompt' || e.kind === 'director_broadcast' || e.kind === 'agent_output',
   );
 
@@ -126,8 +130,9 @@ export function buildSessionDigest(params: {
     activeBroadcast: broadcastClean ? truncate(broadcastClean, 180) : '',
     topics,
     cast,
-    eventCount: events.length,
+    eventCount: roomEvents.length,
     enabled: true,
+    roomId: scopedRoom,
   };
 }
 
@@ -135,8 +140,12 @@ export function buildMemoryContextBlock(
   digests: readonly StageMemoryDigest[],
   characterId?: string,
   maxDigests = 3,
+  roomId?: 'stage' | 'private',
 ): string {
-  const active = digests.filter((d) => d.enabled).slice(0, maxDigests);
+  const targetRoom = roomId ? (roomId === 'private' ? 'private' : 'stage') : null;
+  const active = digests
+    .filter((d) => d.enabled && (!targetRoom || (d.roomId === 'private' ? 'private' : 'stage') === targetRoom))
+    .slice(0, maxDigests);
   if (active.length === 0) return '';
 
   const lines = active.map((d) => {
@@ -155,8 +164,12 @@ export function buildMemoryContextBlock(
 export function getLatestMemorySnippet(
   digests: readonly StageMemoryDigest[],
   characterId?: string,
+  roomId?: 'stage' | 'private',
 ): { title: string; summary: string; ownNote: string | null } | null {
-  const latest = digests.find((d) => d.enabled);
+  const targetRoom = roomId ? (roomId === 'private' ? 'private' : 'stage') : null;
+  const latest = digests.find(
+    (d) => d.enabled && (!targetRoom || (d.roomId === 'private' ? 'private' : 'stage') === targetRoom),
+  );
   if (!latest) return null;
   const ownNote = characterId
     ? latest.cast.find((c) => c.characterId === characterId)?.lastUtterance ?? null

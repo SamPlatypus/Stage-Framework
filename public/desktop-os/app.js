@@ -1,11 +1,29 @@
 // FriendBot OS — Standalone Desktop Environment Runtime (zero node_modules)
 (function () {
   const STATE_KEY = 'friendbot-os-state-v1';
+  const ROOM_PREFS_KEY = 'friendbot-os-room-prefs-v1';
   const theme = window.FriendBotTheme.loadTheme();
 
   let characters = structuredClone(window.RIGFORGE_DEFAULTS);
   let windows = [];
   let activeBroadcast = '';
+  let privateBroadcast = '';
+  let privateEvents = [];
+  let roomLayout = 'stage'; // 'stage' | 'split' | 'private'
+  let splitRatio = 0.65;
+  let stageBusMuted = false;
+  let privateBusMuted = false;
+  let webmMode = 'canvas';
+  let isRecordingWebm = false;
+  let webmRecorder = null;
+  let webmStream = null;
+  let webmChunks = [];
+  let webmStartedAt = 0;
+  let webmTimerId = null;
+  let webmRunning = false;
+  let webmFeedbackText = '';
+  let webmErrorText = '';
+  const webmImgCache = new Map();
   let mcpEndpoint = '/api/mcp';
   let totalTokens = 0;
   let stageBusy = false;
@@ -500,23 +518,510 @@
     renderSceneBar();
   }
 
+  function getRoomId(win) {
+    return win && win.roomId === 'private' ? 'private' : 'stage';
+  }
+
+  function getStageWindows() {
+    return windows.filter((w) => getRoomId(w) === 'stage');
+  }
+
+  function getPrivateWindows() {
+    return windows.filter((w) => getRoomId(w) === 'private');
+  }
+
+  function clampSplit(r) {
+    return Math.min(0.8, Math.max(0.35, Number.isFinite(r) ? r : 0.65));
+  }
+
+  function loadRoomPrefs() {
+    try {
+      const raw = localStorage.getItem(ROOM_PREFS_KEY);
+      if (!raw) return;
+      const p = JSON.parse(raw);
+      if (p && (p.layout === 'stage' || p.layout === 'split' || p.layout === 'private')) {
+        roomLayout = p.layout;
+      }
+      if (p && typeof p.ratio === 'number') {
+        splitRatio = clampSplit(p.ratio);
+      }
+    } catch {
+      // ignore
+    }
+  }
+
+  function saveRoomPrefs() {
+    try {
+      localStorage.setItem(ROOM_PREFS_KEY, JSON.stringify({ layout: roomLayout, ratio: splitRatio }));
+    } catch {
+      // ignore
+    }
+  }
+
+  function moveWindowToRoom(windowId, targetRoom) {
+    const win = windows.find((w) => w.windowId === windowId);
+    if (!win) return;
+    const room = targetRoom === 'private' ? 'private' : 'stage';
+    win.roomId = room;
+    win.minimized = false;
+    if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.stopChannel(windowId);
+    persist();
+    renderRoomLayout();
+    renderWindows();
+    if (viewMode === 'stage') {
+      syncStageBroadcastTargets();
+      renderStageTiles();
+    }
+    renderPrivateCrew();
+    updateTray();
+  }
+
+  function renderRoomLayout() {
+    const desktop = document.getElementById('desktop-surface');
+    const handle = document.getElementById('room-split-handle');
+    const priv = document.getElementById('private-crew-panel');
+    const readout = document.getElementById('room-split-readout');
+    const stageBusBtn = document.getElementById('stage-bus-mute-btn');
+    const stageCount = getStageWindows().length;
+    const privCount = getPrivateWindows().length;
+
+    document.querySelectorAll('[data-room-mode]').forEach((btn) => {
+      const mode = btn.getAttribute('data-room-mode');
+      const active = mode === roomLayout;
+      btn.classList.toggle('active', active);
+      btn.setAttribute('aria-pressed', String(active));
+      if (mode === 'stage') btn.textContent = `Main Stage (${stageCount})`;
+      else if (mode === 'private') btn.textContent = `Private (${privCount})`;
+    });
+
+    if (readout) {
+      readout.hidden = roomLayout !== 'split';
+      readout.textContent = `${Math.round(splitRatio * 100)}/${Math.round((1 - splitRatio) * 100)}`;
+    }
+    if (stageBusBtn) {
+      stageBusBtn.hidden = !(roomLayout === 'split' || privCount > 0);
+      stageBusBtn.classList.toggle('muted', stageBusMuted);
+      stageBusBtn.setAttribute('aria-pressed', String(stageBusMuted));
+      stageBusBtn.textContent = stageBusMuted ? 'Stage Muted' : 'Stage Bus';
+    }
+    if (desktop) {
+      if (roomLayout === 'private') {
+        desktop.style.display = 'none';
+      } else if (roomLayout === 'split') {
+        desktop.style.display = '';
+        desktop.style.width = `${splitRatio * 100}%`;
+        desktop.style.flex = 'none';
+      } else {
+        desktop.style.display = '';
+        desktop.style.width = '';
+        desktop.style.flex = '1';
+      }
+    }
+    if (handle) handle.hidden = roomLayout !== 'split';
+    if (priv) priv.hidden = !(roomLayout === 'split' || roomLayout === 'private');
+    if (desktop && roomLayout !== 'private') {
+      desktop.scrollLeft = 0;
+    }
+    if (viewMode === 'stage' && roomLayout !== 'private') {
+      requestAnimationFrame(fitStageTilesToLayer);
+    }
+  }
+
+  function renderPrivateCrew() {
+    const sub = document.getElementById('private-subtitle');
+    const busBtn = document.getElementById('private-bus-mute-btn');
+    const banner = document.getElementById('private-broadcast-banner');
+    const bannerText = document.getElementById('private-broadcast-text');
+    const strip = document.getElementById('private-bots-strip');
+    const mountSel = document.getElementById('private-mount-select');
+    const targetSel = document.getElementById('private-target-select');
+    const eventsEl = document.getElementById('private-events-list');
+
+    const pWins = getPrivateWindows();
+    if (sub) sub.textContent = `Isolated scratchpad · ${pWins.length} bot${pWins.length === 1 ? '' : 's'}`;
+    if (busBtn) {
+      busBtn.classList.toggle('muted', privateBusMuted);
+      busBtn.setAttribute('aria-pressed', String(privateBusMuted));
+      busBtn.textContent = privateBusMuted ? 'Muted' : 'Bus On';
+    }
+    if (banner && bannerText) {
+      banner.hidden = !privateBroadcast;
+      bannerText.textContent = privateBroadcast ? `Cue: ${privateBroadcast}` : '';
+    }
+    if (mountSel) {
+      const prev = mountSel.value;
+      mountSel.innerHTML = characters
+        .map((c) => `<option value="${escapeHtml(c.id)}">${escapeHtml(c.name)} (${escapeHtml(c.role)})</option>`)
+        .join('');
+      if (prev && characters.some((c) => c.id === prev)) mountSel.value = prev;
+      else if (characters.length) mountSel.value = characters[characters.length - 1].id;
+    }
+    if (targetSel) {
+      const prev = targetSel.value || 'all';
+      targetSel.innerHTML =
+        '<option value="all">All Private</option>' +
+        pWins
+          .map((w) => {
+            const c = findChar(w.characterId);
+            return c ? `<option value="${escapeHtml(w.windowId)}">${escapeHtml(c.name)}</option>` : '';
+          })
+          .join('');
+      targetSel.value = [...targetSel.options].some((o) => o.value === prev) ? prev : 'all';
+    }
+    if (strip) {
+      if (!pWins.length) {
+        strip.innerHTML = '<span class="muted" style="font-size:10.5px">No bots backstage yet. Move one from Main Stage or add below.</span>';
+      } else {
+        strip.innerHTML = pWins
+          .map((w) => {
+            const c = findChar(w.characterId);
+            if (!c) return '';
+            return `
+              <span class="private-bot-chip" data-private-chip="${escapeHtml(c.name.toLowerCase())}">
+                <img src="${escapeHtml(c.appearance.avatarUrl || '')}" alt="${escapeHtml(c.name)}" onerror="this.style.display='none'" />
+                <strong>${escapeHtml(c.name)}</strong>
+                <button type="button" class="private-chip-btn" data-p-mute="${escapeHtml(w.windowId)}" aria-label="${w.muted ? 'Unmute' : 'Mute'} ${escapeHtml(c.name)}">${w.muted ? '🔇' : '🔊'}</button>
+                <button type="button" class="private-chip-btn promote" data-p-promote="${escapeHtml(w.windowId)}" title="Promote ${escapeHtml(c.name)} to Main Stage" aria-label="Promote ${escapeHtml(c.name)} to Main Stage">←</button>
+                <button type="button" class="private-chip-btn" data-p-close="${escapeHtml(w.windowId)}" aria-label="Close ${escapeHtml(c.name)}">✕</button>
+              </span>
+            `;
+          })
+          .join('');
+        strip.querySelectorAll('[data-p-mute]').forEach((b) => {
+          b.addEventListener('click', () => {
+            const w = windows.find((item) => item.windowId === b.getAttribute('data-p-mute'));
+            if (!w) return;
+            w.muted = !w.muted;
+            persist();
+            renderPrivateCrew();
+          });
+        });
+        strip.querySelectorAll('[data-p-promote]').forEach((b) => {
+          b.addEventListener('click', () => {
+            moveWindowToRoom(b.getAttribute('data-p-promote'), 'stage');
+          });
+        });
+        strip.querySelectorAll('[data-p-close]').forEach((b) => {
+          b.addEventListener('click', () => {
+            const id = b.getAttribute('data-p-close');
+            windows = windows.filter((item) => item.windowId !== id);
+            persist();
+            renderRoomLayout();
+            renderPrivateCrew();
+            renderWindows();
+          });
+        });
+      }
+    }
+    if (eventsEl) {
+      if (!privateEvents.length) {
+        eventsEl.innerHTML =
+          '<div class="muted" style="text-align:center;padding:12px;border:1px dashed rgba(51,65,85,0.85);border-radius:8px;font-size:11px">Bounce ideas off your private crew here. Nothing here appears on Main Stage or in WebM recordings.</div>';
+      } else {
+        eventsEl.innerHTML = privateEvents
+          .map(
+            (ev) => `
+            <div class="private-event-card ${ev.kind === 'user' ? 'user' : ''}" data-private-event="true">
+              <div class="private-event-meta">
+                <strong>${escapeHtml(ev.sender)}</strong>
+                <span class="mono">${escapeHtml(ev.time || '')}</span>
+              </div>
+              <div>${escapeHtml(ev.text)}</div>
+            </div>
+          `,
+          )
+          .join('');
+        eventsEl.scrollTop = eventsEl.scrollHeight;
+      }
+    }
+  }
+
+  function pickWebmMime() {
+    if (typeof MediaRecorder === 'undefined') return '';
+    const list = [
+      'video/webm;codecs=vp9,opus',
+      'video/webm;codecs=vp8,opus',
+      'video/webm;codecs=vp9',
+      'video/webm;codecs=vp8',
+      'video/webm',
+    ];
+    for (const m of list) {
+      if (MediaRecorder.isTypeSupported(m)) return m;
+    }
+    return '';
+  }
+
+  function getCachedImg(url) {
+    if (!url) return null;
+    const hit = webmImgCache.get(url);
+    if (hit) return hit.complete && hit.naturalWidth > 0 ? hit : null;
+    const img = new Image();
+    img.crossOrigin = 'anonymous';
+    img.src = url;
+    webmImgCache.set(url, img);
+    return null;
+  }
+
+  function drawRoundedRect(ctx, x, y, w, h, r) {
+    const rad = Math.min(r, w / 2, h / 2);
+    ctx.beginPath();
+    ctx.moveTo(x + rad, y);
+    ctx.arcTo(x + w, y, x + w, y + h, rad);
+    ctx.arcTo(x + w, y + h, x, y + h, rad);
+    ctx.arcTo(x, y + h, x, y, rad);
+    ctx.arcTo(x, y, x + w, y, rad);
+    ctx.closePath();
+  }
+
+  function paintCanvasFrame(ctx, W, H) {
+    if (stageBg === 'pure-black') {
+      ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, W, H);
+    } else {
+      const grad = ctx.createLinearGradient(0, 0, 0, H);
+      grad.addColorStop(0, '#11161f');
+      grad.addColorStop(1, '#090c11');
+      ctx.fillStyle = grad;
+      ctx.fillRect(0, 0, W, H);
+    }
+    const captionH = captionsEnabled && liveCaption ? 46 : 0;
+    const stageH = H - captionH;
+    const vp = getStageViewport();
+    const sx = W / Math.max(1, vp.width || 1020);
+    const sy = stageH / Math.max(1, vp.height || 640);
+    const spotId = resolveSpotlightWindowId();
+
+    getStageWindows().forEach((win) => {
+      const char = findChar(win.characterId);
+      if (!char) return;
+      const accent = (char.appearance && char.appearance.habitat && char.appearance.habitat.accentHex) || '#60a5fa';
+      const tx = win.x * sx;
+      const ty = win.y * sy;
+      const tw = Math.max(80, win.w * sx);
+      const th = Math.max(70, win.h * sy);
+      const isSpot = spotId && spotId === win.windowId;
+      const isDim = spotId && spotId !== win.windowId;
+
+      ctx.save();
+      ctx.globalAlpha = isDim ? 0.44 : 1;
+      drawRoundedRect(ctx, tx, ty, tw, th, 14);
+      ctx.fillStyle = '#0f172a';
+      ctx.fill();
+      ctx.lineWidth = isSpot || speakingState.has(win.windowId) ? 3 : 1.5;
+      ctx.strokeStyle = accent;
+      ctx.stroke();
+
+      const ring = Math.min(tw * 0.44, th * 0.46, 165);
+      const cx = tx + tw / 2;
+      const cy = ty + th * 0.44;
+      const img = getCachedImg(char.appearance.avatarUrl);
+      ctx.save();
+      ctx.beginPath();
+      ctx.arc(cx, cy, ring / 2, 0, Math.PI * 2);
+      ctx.closePath();
+      ctx.clip();
+      ctx.fillStyle = '#0f172a';
+      ctx.fill();
+      if (img) ctx.drawImage(img, cx - ring / 2, cy - ring / 2, ring, ring);
+      ctx.restore();
+      ctx.beginPath();
+      ctx.arc(cx, cy, ring / 2, 0, Math.PI * 2);
+      ctx.lineWidth = 2.5;
+      ctx.strokeStyle = accent;
+      ctx.stroke();
+
+      ctx.fillStyle = '#ffffff';
+      ctx.font = '600 16px system-ui, sans-serif';
+      ctx.fillText(char.name, tx + 16, ty + th - 26);
+      ctx.fillStyle = '#94a3b8';
+      ctx.font = '12px system-ui, sans-serif';
+      ctx.fillText(`${char.role === 'director' ? 'Director' : 'Friendbot'} · ${char.model.modelClass}`, tx + 16, ty + th - 10);
+      ctx.restore();
+    });
+
+    if (captionH && liveCaption) {
+      ctx.fillStyle = 'rgba(2, 6, 23, 0.95)';
+      ctx.fillRect(0, stageH, W, captionH);
+      ctx.font = '700 14px system-ui, sans-serif';
+      ctx.fillStyle = liveCaption.accentHex || '#60a5fa';
+      const prefix = `${liveCaption.speakerName}: `;
+      ctx.fillText(prefix, 18, stageH + 28);
+      const pw = ctx.measureText(prefix).width;
+      ctx.font = '400 14px system-ui, sans-serif';
+      ctx.fillStyle = '#e2e8f0';
+      ctx.fillText(String(liveCaption.text || '').slice(0, 120), 18 + pw, stageH + 28);
+    }
+  }
+
+  function renderWebmUi() {
+    const cBtn = document.getElementById('webm-mode-canvas');
+    const tBtn = document.getElementById('webm-mode-tab');
+    const note = document.getElementById('webm-mode-note');
+    const recBtn = document.getElementById('webm-record-btn');
+    const stopBtn = document.getElementById('webm-stop-btn');
+    const status = document.getElementById('webm-panel-status');
+    const fb = document.getElementById('webm-feedback');
+    const err = document.getElementById('webm-error');
+    const barStop = document.getElementById('room-bar-webm-stop');
+
+    if (cBtn) {
+      cBtn.classList.toggle('active', webmMode === 'canvas');
+      cBtn.setAttribute('aria-pressed', String(webmMode === 'canvas'));
+      cBtn.disabled = isRecordingWebm;
+    }
+    if (tBtn) {
+      tBtn.classList.toggle('active', webmMode === 'tab');
+      tBtn.setAttribute('aria-pressed', String(webmMode === 'tab'));
+      tBtn.disabled = isRecordingWebm;
+    }
+    if (note) {
+      note.textContent =
+        webmMode === 'canvas'
+          ? 'Records Main Stage only at 1280×720, even while chatting in Private Crew. Kokoro Web Audio is captured; browser fallback TTS is excluded.'
+          : 'Uses browser tab sharing (getDisplayMedia) if permitted by your browser. Kokoro Web Audio is captured; browser fallback TTS is excluded.';
+    }
+    if (recBtn) recBtn.hidden = isRecordingWebm;
+    if (stopBtn) stopBtn.hidden = !isRecordingWebm;
+    const elapsed = formatSceneTime(Date.now() - webmStartedAt);
+    if (status) {
+      status.hidden = !isRecordingWebm;
+      if (isRecordingWebm) status.textContent = `● ${elapsed}`;
+    }
+    if (barStop) {
+      barStop.hidden = !isRecordingWebm;
+      if (isRecordingWebm) barStop.textContent = `● WEBM ${elapsed} · Stop`;
+    }
+    if (fb) {
+      fb.hidden = !webmFeedbackText || Boolean(webmErrorText);
+      fb.textContent = webmFeedbackText;
+    }
+    if (err) {
+      err.hidden = !webmErrorText;
+      err.textContent = webmErrorText;
+    }
+  }
+
+  async function startWebmRecording() {
+    if (isRecordingWebm) return;
+    webmErrorText = '';
+    webmFeedbackText = '';
+    const mime = pickWebmMime();
+    if (!mime) {
+      webmErrorText = 'WebM video recording is not supported in this browser.';
+      renderWebmUi();
+      return;
+    }
+    try {
+      webmChunks = [];
+      let stream;
+      if (webmMode === 'tab') {
+        if (!navigator.mediaDevices || typeof navigator.mediaDevices.getDisplayMedia !== 'function') {
+          throw new Error('Tab capture is unavailable in this browser context. Use Canvas mode instead.');
+        }
+        stream = await navigator.mediaDevices.getDisplayMedia({ video: { frameRate: 30 }, audio: true });
+      } else {
+        const canvas = document.createElement('canvas');
+        canvas.width = 1280;
+        canvas.height = 720;
+        const ctx = canvas.getContext('2d');
+        if (!ctx) throw new Error('Could not initialize canvas compositor.');
+        webmRunning = true;
+        const loop = () => {
+          if (!webmRunning) return;
+          paintCanvasFrame(ctx, 1280, 720);
+          requestAnimationFrame(loop);
+        };
+        requestAnimationFrame(loop);
+        const cStream = canvas.captureStream(30);
+        const tracks = [...cStream.getVideoTracks()];
+        const aStream = window.FriendBotAudioMixer ? window.FriendBotAudioMixer.getStageRecordStream() : null;
+        if (aStream) aStream.getAudioTracks().forEach((t) => tracks.push(t));
+        stream = new MediaStream(tracks);
+        if (viewMode !== 'stage') {
+          viewMode = 'stage';
+          syncViewModeUI();
+        }
+      }
+      webmStream = stream;
+      const recorder = new MediaRecorder(stream, { mimeType: mime });
+      recorder.ondataavailable = (ev) => {
+        if (ev.data && ev.data.size > 0) webmChunks.push(ev.data);
+      };
+      recorder.onstop = () => {
+        webmRunning = false;
+        const dur = Math.max(0, Date.now() - webmStartedAt);
+        const blob = new Blob(webmChunks, { type: mime });
+        webmChunks = [];
+        if (webmStream) {
+          webmStream.getTracks().forEach((t) => t.stop());
+          webmStream = null;
+        }
+        isRecordingWebm = false;
+        clearInterval(webmTimerId);
+        webmTimerId = null;
+        const stamp = new Date().toISOString().replace(/[:.]/g, '-').slice(0, 19);
+        const filename = `stage-${webmMode}-${stamp}.webm`;
+        const url = URL.createObjectURL(blob);
+        const a = document.createElement('a');
+        a.href = url;
+        a.download = filename;
+        a.click();
+        setTimeout(() => URL.revokeObjectURL(url), 1000);
+        webmFeedbackText = `Saved ${filename} (${formatSceneTime(dur)})`;
+        renderWebmUi();
+        renderSceneBar();
+      };
+      webmRecorder = recorder;
+      webmStartedAt = Date.now();
+      isRecordingWebm = true;
+      recorder.start(250);
+      webmTimerId = setInterval(() => {
+        renderWebmUi();
+        renderSceneBar();
+      }, 250);
+      webmFeedbackText = webmMode === 'canvas' ? 'Recording Main Stage canvas (.webm)…' : 'Recording selected tab (.webm)…';
+      renderWebmUi();
+      renderSceneBar();
+    } catch (err) {
+      webmRunning = false;
+      webmErrorText = (err && err.message) || 'Could not start WebM recording.';
+      renderWebmUi();
+    }
+  }
+
+  function stopWebmRecording() {
+    if (!webmRecorder || webmRecorder.state === 'inactive') return;
+    webmRecorder.stop();
+  }
+
   function renderSceneBar() {
     const bar = document.getElementById('stage-scene-bar');
     const recView = document.getElementById('stage-scene-rec-view');
+    const webmView = document.getElementById('stage-scene-webm-view');
     const repView = document.getElementById('stage-scene-replay-view');
     if (!bar || !recView || !repView) return;
-    const show = viewMode === 'stage' && (isRecordingScene || Boolean(replayScene));
+    const show = viewMode === 'stage' && (isRecordingScene || isRecordingWebm || Boolean(replayScene));
     bar.hidden = !show;
     if (show) {
       if (isRecordingScene) {
         recView.hidden = false;
+        if (webmView) webmView.hidden = true;
         repView.hidden = true;
         const tEl = document.getElementById('stage-scene-rec-time');
         const eEl = document.getElementById('stage-scene-rec-events');
         if (tEl) tEl.textContent = formatSceneTime(Date.now() - recStartedAt);
         if (eEl) eEl.textContent = `· ${recEvents.length} events`;
+      } else if (isRecordingWebm && !replayScene) {
+        recView.hidden = true;
+        if (webmView) webmView.hidden = false;
+        repView.hidden = true;
+        const wt = document.getElementById('stage-scene-webm-time');
+        const wm = document.getElementById('stage-scene-webm-mode');
+        if (wt) wt.textContent = formatSceneTime(Date.now() - webmStartedAt);
+        if (wm) wm.textContent = `· ${webmMode === 'canvas' ? 'Canvas' : 'Tab'}`;
       } else if (replayScene) {
         recView.hidden = true;
+        if (webmView) webmView.hidden = true;
         repView.hidden = false;
         const playBtn = document.getElementById('replay-play-toggle');
         const titleEl = document.getElementById('replay-scene-title');
@@ -647,7 +1152,7 @@
   }
 
   function getDirectorWindowId() {
-    const dir = windows.find((w) => {
+    const dir = getStageWindows().find((w) => {
       const c = findChar(w.characterId);
       return c && c.role === 'director';
     });
@@ -657,7 +1162,7 @@
   function resolveSpotlightWindowId() {
     if (!spotlightEnabled) return pinnedSpotlightId;
     if (pinnedSpotlightId) return pinnedSpotlightId;
-    const speakingIds = windows
+    const speakingIds = getStageWindows()
       .filter((w) => !w.muted && speakingState.has(w.windowId))
       .map((w) => w.windowId);
     if (speakingIds.length === 0) return null;
@@ -852,7 +1357,7 @@
 
   function applyBlockingPreset(presetId) {
     activeBlocking = presetId;
-    const tiles = windows.map((w) => {
+    const tiles = getStageWindows().map((w) => {
       const c = findChar(w.characterId);
       return { windowId: w.windowId, role: c ? c.role : 'friendbot', name: c ? c.name : w.windowId };
     });
@@ -869,14 +1374,15 @@
     const availH = layer.clientHeight;
     if (availH <= 80) return;
 
+    const sWins = getStageWindows();
     let maxBottom = 0;
-    windows.forEach((w) => {
+    sWins.forEach((w) => {
       maxBottom = Math.max(maxBottom, w.y + w.h);
     });
     const targetBottom = availH - 8;
     const scaleY = maxBottom > targetBottom && maxBottom > 0 ? targetBottom / maxBottom : 1;
 
-    windows.forEach((win) => {
+    sWins.forEach((win) => {
       const tile = layer.querySelector(`[data-stage-win="${win.windowId}"]`);
       if (!tile) return;
       const drawY = scaleY < 1 ? Math.max(4, Math.floor(win.y * scaleY)) : win.y;
@@ -1101,7 +1607,8 @@
   }
 
   function triggerBatchStageSpeech(items) {
-    const candidates = (items || windows.map((w) => {
+    const sWins = getStageWindows();
+    const candidates = (items || sWins.map((w) => {
       const c = findChar(w.characterId);
       const latest = [...w.messages].reverse().find((m) => m.role === 'agent');
       return {
@@ -1110,7 +1617,7 @@
         text: (latest && latest.text) || (c && c.appearance && c.appearance.idleMood) || 'Ready.',
       };
     })).filter((entry) => {
-      const win = windows.find((w) => w.windowId === entry.windowId);
+      const win = sWins.find((w) => w.windowId === entry.windowId);
       return win && !win.muted;
     });
     if (candidates.length === 0) return;
@@ -1125,7 +1632,7 @@
     }
 
     candidates.forEach((entry) => {
-      const win = windows.find((w) => w.windowId === entry.windowId);
+      const win = sWins.find((w) => w.windowId === entry.windowId);
       const char = win ? findChar(win.characterId) : null;
       if (win && char) startAgentSpeech(win, char, entry.text);
     });
@@ -1239,7 +1746,7 @@
     const prev = sel.value || 'all';
     sel.innerHTML =
       '<option value="all">All Agents</option>' +
-      windows
+      getStageWindows()
         .map((w) => {
           const c = findChar(w.characterId);
           return c ? `<option value="${escapeHtml(w.windowId)}">${escapeHtml(c.name)}</option>` : '';
@@ -1254,16 +1761,17 @@
     if (!layer) return;
     layer.innerHTML = '';
 
+    const sWins = getStageWindows();
     const viewport = getStageViewport();
     const spotlightId = resolveSpotlightWindowId();
     const directorSpeaking =
       duckingEnabled &&
-      windows.some((w) => {
+      sWins.some((w) => {
         const c = findChar(w.characterId);
         return c && c.role === 'director' && !w.muted && speakingState.has(w.windowId);
       });
 
-    windows.forEach((win) => {
+    sWins.forEach((win) => {
       const char = findChar(win.characterId);
       if (!char) return;
       const app = char.appearance || {};
@@ -1446,6 +1954,12 @@
       if (typeof saved.activeBroadcast === 'string') {
         activeBroadcast = saved.activeBroadcast;
       }
+      if (typeof saved.privateBroadcast === 'string') {
+        privateBroadcast = saved.privateBroadcast;
+      }
+      if (Array.isArray(saved.privateEvents)) {
+        privateEvents = saved.privateEvents;
+      }
       if (typeof saved.mcpEndpoint === 'string') {
         mcpEndpoint = saved.mcpEndpoint;
       }
@@ -1461,7 +1975,7 @@
     try {
       localStorage.setItem(
         STATE_KEY,
-        JSON.stringify({ characters, windows, activeBroadcast, mcpEndpoint, totalTokens }),
+        JSON.stringify({ characters, windows, activeBroadcast, privateBroadcast, privateEvents, mcpEndpoint, totalTokens }),
       );
     } catch {
       // ignore quota errors
@@ -1524,8 +2038,9 @@
     const statusEl = document.getElementById('tray-status');
     const clockEl = document.getElementById('tray-clock');
 
-    const activeBots = windows.filter((w) => !w.minimized).length;
-    if (botsEl) botsEl.textContent = `Bots: ${activeBots}/${windows.length}`;
+    const sWins = getStageWindows();
+    const activeBots = sWins.filter((w) => !w.minimized).length;
+    if (botsEl) botsEl.textContent = `Bots: ${activeBots}/${sWins.length}`;
     if (tokEl) tokEl.textContent = `${totalTokens} tok`;
     if (statusEl) statusEl.textContent = stageBusy ? 'Running' : 'Ready';
     if (clockEl) {
@@ -1558,7 +2073,7 @@
     const bar = document.getElementById('taskbar-windows');
     if (!bar) return;
     bar.innerHTML = '';
-    windows.forEach((win) => {
+    getStageWindows().forEach((win) => {
       const char = findChar(win.characterId);
       if (!char) return;
       const btn = document.createElement('button');
@@ -1581,19 +2096,29 @@
     });
   }
 
-  async function sendMessageToWindow(win, promptText, isBroadcast) {
+  async function sendMessageToWindow(win, promptText, isBroadcast, roomOverride) {
     const char = findChar(win.characterId);
     if (!char) return;
-
+    const room = roomOverride === 'private' || getRoomId(win) === 'private' ? 'private' : 'stage';
     const time = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     win.messages.push({
       role: isBroadcast ? 'system' : 'user',
-      sender: isBroadcast ? 'Director Broadcast' : 'You',
+      sender: isBroadcast ? (room === 'private' ? 'Private Cue' : 'Director Broadcast') : 'You',
       text: promptText,
       time,
     });
+    if (room === 'private') {
+      privateEvents.push({
+        id: `pe-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'user',
+        sender: isBroadcast ? 'Private Cue' : 'You',
+        text: promptText,
+        time,
+      });
+      renderPrivateCrew();
+    }
     persist();
-    renderWindows();
+    if (room === 'stage') renderWindows();
 
     stageBusy = true;
     updateTray();
@@ -1601,25 +2126,39 @@
     const res = await window.FriendBotMCP.runInference({
       character: char,
       prompt: promptText,
-      broadcast: activeBroadcast,
+      broadcast: room === 'private' ? privateBroadcast : activeBroadcast,
       memoryBlock: memCtx.block,
       memoryTitle: memCtx.title,
     });
-    totalTokens += res.tokens;
+    if (room === 'stage') totalTokens += res.tokens;
+    const replyTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     win.messages.push({
       role: 'agent',
       sender: `${char.name} (${res.backend} · ${res.latencyMs}ms)`,
       text: res.text,
-      time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+      time: replyTime,
     });
+    if (room === 'private') {
+      privateEvents.push({
+        id: `pe-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
+        kind: 'agent',
+        sender: char.name,
+        text: res.text,
+        time: replyTime,
+      });
+      renderPrivateCrew();
+    }
     stageBusy = false;
     persist();
-    renderWindows();
+    if (room === 'stage') renderWindows();
     updateTray();
-    speakText(res.text, char, win.muted);
+    const busMuted = room === 'private' ? privateBusMuted : stageBusMuted;
+    if (!busMuted) speakText(res.text, char, win.muted);
   }
 
   function renderWindows() {
+    renderRoomLayout();
+    renderPrivateCrew();
     if (viewMode === 'stage') {
       renderStageTiles();
       renderTaskbar();
@@ -1630,7 +2169,7 @@
     if (!layer) return;
     layer.innerHTML = '';
 
-    windows.forEach((win) => {
+    getStageWindows().forEach((win) => {
       const char = findChar(win.characterId);
       if (!char) return;
 
@@ -1658,6 +2197,7 @@
           <span class="win-role">${escapeHtml(char.role === 'director' ? 'Director' : char.model.modelClass)}</span>
         </div>
         <div class="win-controls">
+          <button type="button" class="win-ctrl-btn to-private" data-act="to-private" data-move-private="${escapeHtml(char.name.toLowerCase())}" title="Move ${escapeHtml(char.name)} to Private Crew" aria-label="Move ${escapeHtml(char.name)} to Private Crew">→</button>
           <button type="button" class="win-ctrl-btn" data-act="mute" title="${win.muted ? 'Unmute' : 'Mute'}" aria-label="${win.muted ? 'Unmute' : 'Mute'} ${escapeHtml(char.name)}">${win.muted ? '🔇' : '🔊'}</button>
           <button type="button" class="win-ctrl-btn" data-act="settings" title="Window settings" aria-label="Settings for ${escapeHtml(char.name)}">⚙</button>
           <button type="button" class="win-ctrl-btn" data-act="min" title="Minimize" aria-label="Minimize ${escapeHtml(char.name)}">_</button>
@@ -1803,7 +2343,10 @@
         btn.addEventListener('click', (e) => {
           e.stopPropagation();
           const act = btn.getAttribute('data-act');
-          if (act === 'mute') {
+          if (act === 'to-private') {
+            moveWindowToRoom(win.windowId, 'private');
+            return;
+          } else if (act === 'mute') {
             win.muted = !win.muted;
           } else if (act === 'settings') {
             win.settingsOpen = !win.settingsOpen;
@@ -1968,7 +2511,7 @@
   function tileAllWindows() {
     const desktop = document.getElementById('desktop-surface');
     const rect = desktop ? desktop.getBoundingClientRect() : { width: 1280, height: 720 };
-    const visible = windows.filter((w) => !w.minimized);
+    const visible = getStageWindows().filter((w) => !w.minimized);
     const slots = window.FriendBotWM.computeTiledLayout(visible.length, rect);
     visible.forEach((win, i) => {
       win.maximized = false;
@@ -2565,6 +3108,154 @@
       triggerBatchStageSpeech();
     });
 
+    // Phase 3: Room Split & Dual Audio Buses
+    document.querySelectorAll('[data-room-mode]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const mode = btn.getAttribute('data-room-mode');
+        if (mode === 'stage' || mode === 'split' || mode === 'private') {
+          roomLayout = mode;
+          saveRoomPrefs();
+          renderRoomLayout();
+          if (mode !== 'private') {
+            requestAnimationFrame(() => {
+              const d = document.getElementById('desktop-surface');
+              if (d) d.scrollLeft = 0;
+              if (viewMode === 'stage') applyBlockingPreset(activeBlocking || 'gallery');
+              else tileAllWindows();
+            });
+          }
+        }
+      });
+    });
+
+    document.getElementById('stage-bus-mute-btn')?.addEventListener('click', () => {
+      stageBusMuted = !stageBusMuted;
+      if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setRoomMuted('stage', stageBusMuted);
+      renderRoomLayout();
+    });
+
+    document.getElementById('private-bus-mute-btn')?.addEventListener('click', () => {
+      privateBusMuted = !privateBusMuted;
+      if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setRoomMuted('private', privateBusMuted);
+      renderPrivateCrew();
+    });
+
+    document.getElementById('private-broadcast-clear')?.addEventListener('click', () => {
+      privateBroadcast = '';
+      persist();
+      renderPrivateCrew();
+    });
+
+    document.getElementById('private-mount-btn')?.addEventListener('click', () => {
+      const sel = document.getElementById('private-mount-select');
+      const char = sel ? findChar(sel.value) : null;
+      if (!char) return;
+      const newWin = {
+        windowId: `win-${char.id}-${Date.now().toString(36).slice(-4)}`,
+        characterId: char.id,
+        roomId: 'private',
+        x: 120,
+        y: 60,
+        w: 440,
+        h: 340,
+        z: window.FriendBotWM.nextZ(),
+        minimized: false,
+        maximized: false,
+        muted: false,
+        ragOpen: false,
+        settingsOpen: false,
+        messages: [
+          {
+            role: 'system',
+            sender: 'Private Crew',
+            text: `Mounted ${char.name} backstage in Private Crew.`,
+            time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+          },
+        ],
+      };
+      windows.push(newWin);
+      persist();
+      renderRoomLayout();
+      renderPrivateCrew();
+      renderWindows();
+    });
+
+    const submitPrivate = (mode) => {
+      const inp = document.getElementById('private-prompt-input');
+      const tgt = document.getElementById('private-target-select');
+      const text = inp ? inp.value.trim() : '';
+      if (!text) return;
+      const pWins = getPrivateWindows();
+      if (!pWins.length) return;
+      if (inp) inp.value = '';
+      if (mode === 'broadcast') {
+        privateBroadcast = text;
+        persist();
+        renderPrivateCrew();
+        pWins.forEach((w) => void sendMessageToWindow(w, text, true, 'private'));
+        return;
+      }
+      const targetId = tgt ? tgt.value : 'all';
+      const targets = targetId === 'all' ? pWins : pWins.filter((w) => w.windowId === targetId);
+      targets.forEach((w) => void sendMessageToWindow(w, text, false, 'private'));
+    };
+
+    document.getElementById('private-composer-form')?.addEventListener('submit', (e) => {
+      e.preventDefault();
+      submitPrivate('prompt');
+    });
+    document.getElementById('private-cue-all-btn')?.addEventListener('click', () => {
+      submitPrivate('broadcast');
+    });
+
+    const splitHandle = document.getElementById('room-split-handle');
+    if (splitHandle) {
+      splitHandle.addEventListener('dblclick', () => {
+        splitRatio = 0.65;
+        saveRoomPrefs();
+        renderRoomLayout();
+      });
+      splitHandle.addEventListener('pointerdown', (e) => {
+        const wrap = document.getElementById('dual-room-wrap');
+        if (!wrap) return;
+        e.preventDefault();
+        const rect = wrap.getBoundingClientRect();
+        const onMove = (ev) => {
+          splitRatio = clampSplit((ev.clientX - rect.left) / Math.max(1, rect.width));
+          renderRoomLayout();
+        };
+        const onUp = () => {
+          saveRoomPrefs();
+          window.removeEventListener('pointermove', onMove);
+          window.removeEventListener('pointerup', onUp);
+          requestAnimationFrame(() => {
+            const d = document.getElementById('desktop-surface');
+            if (d) d.scrollLeft = 0;
+            if (viewMode === 'stage') applyBlockingPreset(activeBlocking || 'gallery');
+            else tileAllWindows();
+          });
+        };
+        window.addEventListener('pointermove', onMove);
+        window.addEventListener('pointerup', onUp);
+      });
+    }
+
+    // Phase 3: Tier 2 WebM Recorder controls
+    document.getElementById('webm-mode-canvas')?.addEventListener('click', () => {
+      if (isRecordingWebm) return;
+      webmMode = 'canvas';
+      renderWebmUi();
+    });
+    document.getElementById('webm-mode-tab')?.addEventListener('click', () => {
+      if (isRecordingWebm) return;
+      webmMode = 'tab';
+      renderWebmUi();
+    });
+    document.getElementById('webm-record-btn')?.addEventListener('click', () => void startWebmRecording());
+    document.getElementById('webm-stop-btn')?.addEventListener('click', stopWebmRecording);
+    document.getElementById('room-bar-webm-stop')?.addEventListener('click', stopWebmRecording);
+    document.getElementById('stage-scene-webm-stop-btn')?.addEventListener('click', stopWebmRecording);
+
     // Close Command Center & Blocking Popover on desktop click outside
     document.getElementById('desktop-surface')?.addEventListener('pointerdown', (e) => {
       if (!e.target.closest('#command-menu') && !e.target.closest('[data-action]')) {
@@ -2579,6 +3270,7 @@
 
   // Boot sequence
   loadPersisted();
+  loadRoomPrefs();
   loadBlockingState();
   loadMemories();
   loadScenes();
@@ -2586,6 +3278,8 @@
     seedDefaultWindows();
   }
   window.FriendBotTheme.applyTheme(theme);
+  renderRoomLayout();
+  renderWebmUi();
   renderBroadcast();
   renderWindows();
   renderCommandLists();

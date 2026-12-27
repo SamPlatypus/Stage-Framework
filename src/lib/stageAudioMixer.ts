@@ -4,9 +4,12 @@ import {
   DEFAULT_DUCK_GAIN,
 } from './spatialAudio';
 
+import type { StageRoomId } from './types';
+
 export interface MixerChannelInfo {
   agentKey: string;
   role: 'director' | 'friendbot';
+  roomId: StageRoomId;
   pan: number;
   baseGain: number;
   duckMultiplier: number;
@@ -17,6 +20,7 @@ export interface MixerChannelInfo {
 interface InternalChannel {
   agentKey: string;
   role: 'director' | 'friendbot';
+  roomId: StageRoomId;
   audio: HTMLAudioElement;
   objectUrl: string;
   source: MediaElementAudioSourceNode;
@@ -50,6 +54,10 @@ function createAudioContext(): AudioContext | null {
  */
 class StageAudioMixer {
   private ctx: AudioContext | null = null;
+  private stageBus: GainNode | null = null;
+  private privateBus: GainNode | null = null;
+  private stageRecordDest: MediaStreamAudioDestinationNode | null = null;
+  private roomMuted: Record<StageRoomId, boolean> = { stage: false, private: false };
   private channels = new Map<string, InternalChannel>();
   private duckingEnabled = true;
   private spatialEnabled = true;
@@ -58,6 +66,14 @@ class StageAudioMixer {
   private ensureContext(): AudioContext | null {
     if (!this.ctx) {
       this.ctx = createAudioContext();
+      if (this.ctx) {
+        this.stageBus = this.ctx.createGain();
+        this.privateBus = this.ctx.createGain();
+        this.stageBus.gain.value = this.roomMuted.stage ? 0 : 1;
+        this.privateBus.gain.value = this.roomMuted.private ? 0 : 1;
+        this.stageBus.connect(this.ctx.destination);
+        this.privateBus.connect(this.ctx.destination);
+      }
     }
     if (this.ctx && this.ctx.state === 'suspended') {
       void this.ctx.resume().catch(() => {
@@ -65,6 +81,34 @@ class StageAudioMixer {
       });
     }
     return this.ctx;
+  }
+
+  public setRoomMuted(roomId: StageRoomId, muted: boolean): void {
+    this.roomMuted[roomId] = muted;
+    const bus = roomId === 'private' ? this.privateBus : this.stageBus;
+    if (bus && this.ctx) {
+      bus.gain.setTargetAtTime(muted ? 0 : 1, this.ctx.currentTime, 0.03);
+    } else if (bus) {
+      bus.gain.value = muted ? 0 : 1;
+    }
+  }
+
+  public isRoomMuted(roomId: StageRoomId): boolean {
+    return this.roomMuted[roomId];
+  }
+
+  public getStageRecordStream(): MediaStream | null {
+    const ctx = this.ensureContext();
+    if (!ctx || !this.stageBus) return null;
+    if (!this.stageRecordDest) {
+      try {
+        this.stageRecordDest = ctx.createMediaStreamDestination();
+        this.stageBus.connect(this.stageRecordDest);
+      } catch {
+        return null;
+      }
+    }
+    return this.stageRecordDest.stream;
   }
 
   public isSupported(): boolean {
@@ -100,6 +144,7 @@ class StageAudioMixer {
   public attachChannel(params: {
     agentKey: string;
     role: 'director' | 'friendbot';
+    roomId?: StageRoomId;
     audio: HTMLAudioElement;
     objectUrl: string;
     pan?: number;
@@ -109,6 +154,7 @@ class StageAudioMixer {
     if (!ctx) return false;
 
     this.stopChannel(params.agentKey);
+    const roomId: StageRoomId = params.roomId === 'private' ? 'private' : 'stage';
 
     try {
       const source = ctx.createMediaElementSource(params.audio);
@@ -127,11 +173,13 @@ class StageAudioMixer {
       source.connect(gainNode);
       gainNode.connect(pannerNode);
       pannerNode.connect(analyser);
-      analyser.connect(ctx.destination);
+      const targetBus = roomId === 'private' ? this.privateBus : this.stageBus;
+      analyser.connect(targetBus ?? ctx.destination);
 
       const channel: InternalChannel = {
         agentKey: params.agentKey,
         role: params.role,
+        roomId,
         audio: params.audio,
         objectUrl: params.objectUrl,
         source,
@@ -187,6 +235,7 @@ class StageAudioMixer {
       list.push({
         agentKey: ch.agentKey,
         role: ch.role,
+        roomId: ch.roomId,
         pan: ch.pan,
         baseGain: ch.baseGain,
         duckMultiplier: ch.duckMultiplier,
@@ -229,6 +278,7 @@ class StageAudioMixer {
     const descriptors = Array.from(this.channels.values()).map((ch) => ({
       agentKey: ch.agentKey,
       role: ch.role,
+      roomId: ch.roomId,
     }));
     const multipliers = computeDuckingMultipliers(descriptors, {
       enabled: this.duckingEnabled,

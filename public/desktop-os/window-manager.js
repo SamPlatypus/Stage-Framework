@@ -21,14 +21,14 @@
   }
 
   function computeTiledLayout(count, desktopRect) {
-    const startX = desktopRect.width > 820 ? 96 : 16;
-    const availW = Math.max(300, desktopRect.width - startX - 16);
-    const availH = Math.max(260, desktopRect.height - 28);
-    const cols = count <= 1 ? 1 : 2;
+    const startX = desktopRect.width > 820 ? 96 : 14;
+    const availW = Math.max(260, desktopRect.width - startX - 16);
+    const availH = Math.max(240, desktopRect.height - 28);
+    const cols = count <= 1 || availW < 560 ? 1 : 2;
     const rows = Math.ceil(count / cols);
-    const gap = 14;
-    const winW = Math.max(290, Math.floor((availW - gap * (cols - 1)) / cols));
-    const winH = Math.max(240, Math.floor((availH - gap * (rows - 1)) / rows));
+    const gap = 12;
+    const winW = Math.max(240, Math.floor((availW - gap * (cols - 1)) / cols));
+    const winH = Math.max(210, Math.floor((availH - gap * (rows - 1)) / rows));
 
     const slots = [];
     for (let i = 0; i < count; i += 1) {
