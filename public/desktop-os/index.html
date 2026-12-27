@@ -178,7 +178,10 @@
             <div class="private-title">Private Crew Stage</div>
             <div id="private-subtitle" class="private-sub">Isolated live avatars · 0 bots</div>
           </div>
-          <button type="button" id="private-bus-mute-btn" class="private-bus-btn" aria-pressed="false">Bus On</button>
+          <div class="row" style="gap:6px;flex-shrink:0">
+            <button type="button" id="private-density-btn" class="private-bus-btn" title="Toggle compact avatar sizing" hidden>Fit</button>
+            <button type="button" id="private-bus-mute-btn" class="private-bus-btn" aria-pressed="false">Bus On</button>
+          </div>
         </div>
         <div class="private-bots-section">
           <div class="private-mount-row">
@@ -192,16 +195,19 @@
         </div>
         <div id="private-avatars-stage" class="private-avatars-stage" role="region" aria-label="Private Crew live character avatars"></div>
         <div class="private-transcript-wrap">
-          <button
-            type="button"
-            id="private-transcript-toggle"
-            class="private-transcript-toggle"
-            aria-expanded="false"
-            aria-controls="private-events-list"
-          >
-            <span id="private-transcript-preview" class="private-transcript-preview"><strong>Chat (0)</strong> <span>Private scratchpad — isolated from Main Stage &amp; WebM</span></span>
-            <span id="private-transcript-caret" aria-hidden="true">▲</span>
-          </button>
+          <div class="private-transcript-bar">
+            <button
+              type="button"
+              id="private-transcript-toggle"
+              class="private-transcript-toggle"
+              aria-expanded="false"
+              aria-controls="private-events-list"
+            >
+              <span id="private-transcript-preview" class="private-transcript-preview"><strong>Chat (0)</strong> <span>Private scratchpad — isolated from Main Stage &amp; WebM</span></span>
+              <span id="private-transcript-caret" aria-hidden="true">▲</span>
+            </button>
+            <button type="button" id="private-quick-pitch-btn" class="private-pitch-btn" title="Immediately broadcast latest Private reply to Main Stage" hidden>Pitch</button>
+          </div>
           <div id="private-events-list" class="private-events-list" hidden></div>
         </div>
         <form id="private-composer-form" class="private-composer">
@@ -294,8 +300,12 @@
             <div class="memory-box">
               <div class="field-label">Local Stage Memory</div>
               <p class="muted small" style="margin:0">
-                Save a compact JSON digest of this session so agents recall topics and prior notes alongside .rigforge RAG next launch.
+                Save a compact JSON digest scoped to Main Stage or Private Crew so each room recalls only its own prior context.
               </p>
+              <div class="seg-row" role="group" aria-label="Memory save room scope">
+                <button type="button" class="seg-btn active" id="memory-scope-stage" aria-pressed="true">Main Stage</button>
+                <button type="button" class="seg-btn" id="memory-scope-private" aria-pressed="false">Private Crew</button>
+              </div>
               <input
                 type="text"
                 id="memory-title-input"
@@ -313,8 +323,15 @@
               <p id="memory-feedback" class="memory-feedback" role="status" hidden></p>
             </div>
 
-            <div class="row between center gap-2">
-              <span id="memory-count-label" class="field-label">Saved Digests (0)</span>
+            <div class="row between center gap-2" style="flex-wrap:wrap">
+              <div class="row center" style="gap:6px">
+                <span id="memory-count-label" class="field-label">Saved (0)</span>
+                <div class="room-filter-group" role="group" aria-label="Filter memories by room">
+                  <button type="button" class="room-filter-btn active" data-mem-filter="all" aria-pressed="true">All</button>
+                  <button type="button" class="room-filter-btn" data-mem-filter="stage" aria-pressed="false">Stage</button>
+                  <button type="button" class="room-filter-btn" data-mem-filter="private" aria-pressed="false">Private</button>
+                </div>
+              </div>
               <div class="row gap-2">
                 <button type="button" id="memory-export-btn" class="mini-btn" disabled>Export</button>
                 <label class="mini-btn" style="cursor:pointer">
@@ -358,6 +375,10 @@
               <p class="muted small" style="margin:0">
                 Capture stage background shifts, blocking changes, spotlight cues, broadcasts, and speeches as a lightweight .scene.json timeline.
               </p>
+              <div class="seg-row" role="group" aria-label="Scene take room scope">
+                <button type="button" class="seg-btn active" id="scenes-scope-stage" aria-pressed="true">Main Stage</button>
+                <button type="button" class="seg-btn" id="scenes-scope-private" aria-pressed="false">Private Crew</button>
+              </div>
               <input
                 type="text"
                 id="scene-title-input"
@@ -372,8 +393,15 @@
               <p id="scene-feedback" class="memory-feedback" role="status" hidden></p>
             </div>
 
-            <div class="row between center gap-2">
-              <span id="scene-count-label" class="field-label">Saved Scenes (0)</span>
+            <div class="row between center gap-2" style="flex-wrap:wrap">
+              <div class="row center" style="gap:6px">
+                <span id="scene-count-label" class="field-label">Scenes (0)</span>
+                <div class="room-filter-group" role="group" aria-label="Filter scenes by room">
+                  <button type="button" class="room-filter-btn active" data-scene-filter="all" aria-pressed="true">All</button>
+                  <button type="button" class="room-filter-btn" data-scene-filter="stage" aria-pressed="false">Stage</button>
+                  <button type="button" class="room-filter-btn" data-scene-filter="private" aria-pressed="false">Private</button>
+                </div>
+              </div>
               <div class="row gap-2">
                 <label class="mini-btn" style="cursor:pointer">
                   Import .scene.json

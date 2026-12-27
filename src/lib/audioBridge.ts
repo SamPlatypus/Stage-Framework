@@ -16,6 +16,38 @@ export interface SpeakOptions {
 
 let activeAudio: HTMLAudioElement | null = null;
 const activeAgentAudio = new Map<string, HTMLAudioElement>();
+const kokoroAvailability = new Map<string, boolean>();
+
+export function resetKokoroAvailabilityCache(endpoint?: string): void {
+  if (endpoint) kokoroAvailability.delete(endpoint.trim());
+  else kokoroAvailability.clear();
+}
+
+export function getKokoroCachedStatus(endpoint: string): boolean | undefined {
+  return kokoroAvailability.get(endpoint.trim());
+}
+
+export async function probeKokoroAvailability(endpoint: string): Promise<boolean> {
+  const clean = endpoint.trim();
+  if (!clean) return false;
+  try {
+    const res = await fetch('/api/audio/kokoro', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        endpointUrl: clean,
+        input: 'ok',
+        voice: 'af_heart',
+        speed: 1,
+      }),
+    });
+    kokoroAvailability.set(clean, res.ok);
+    return res.ok;
+  } catch {
+    kokoroAvailability.set(clean, false);
+    return false;
+  }
+}
 
 export function updateAgentSpatialMix(agentKey: string, pan: number, gain: number): void {
   stageAudioMixer.updateSpatial(agentKey, pan, gain);
@@ -84,7 +116,7 @@ export async function speakWithVoiceProfile(
 
   const endpoint = (kokoroEndpointOverride || voice.kokoroEndpoint || '').trim();
 
-  if (voice.engine === 'kokoro' && endpoint) {
+  if (voice.engine === 'kokoro' && endpoint && kokoroAvailability.get(endpoint) !== false) {
     try {
       const res = await fetch('/api/audio/kokoro', {
         method: 'POST',
@@ -97,6 +129,7 @@ export async function speakWithVoiceProfile(
         }),
       });
       if (res.ok) {
+        kokoroAvailability.set(endpoint, true);
         const blob = await res.blob();
         const url = URL.createObjectURL(blob);
         const audio = new Audio(url);
@@ -143,7 +176,9 @@ export async function speakWithVoiceProfile(
         });
         return { used: 'kokoro' };
       }
+      kokoroAvailability.set(endpoint, false);
     } catch {
+      kokoroAvailability.set(endpoint, false);
       // Fall through cleanly to local browser Web Speech API
     }
   }

@@ -36,6 +36,8 @@ import { StageAvatarTile } from './StageAvatarTile';
 import {
   getAgentAmplitude,
   getStageAudioRecordStream,
+  probeKokoroAvailability,
+  resetKokoroAvailabilityCache,
   setRoomAudioMuted,
   setStageDuckingEnabled,
   setStageSpatialEnabled,
@@ -347,6 +349,7 @@ export function DesktopOsView({
   const webmStartedAtRef = useRef<number>(0);
   const canvasFrameStateRef = useRef<{
     stageBg: string;
+    stageCustomBg?: string;
     viewportW: number;
     viewportH: number;
     tiles: Array<{
@@ -363,10 +366,15 @@ export function DesktopOsView({
       speaking: boolean;
       camera: 'normal' | 'spotlight' | 'dimmed';
       mouthOpen: number;
+      idleAnimation?: string;
+      earStyle?: string;
+      tailStyle?: string;
+      habitatLabel?: string;
     }>;
     caption: { speaker: string; text: string; accentHex: string } | null;
   }>({
     stageBg: 'dim-studio',
+    stageCustomBg: '',
     viewportW: 1020,
     viewportH: 640,
     tiles: [],
@@ -375,6 +383,8 @@ export function DesktopOsView({
   const [menuOpen, setMenuOpen] = useState(false);
   const [menuTab, setMenuTab] = useState<'stage' | 'memory' | 'scenes' | 'add' | 'themes' | 'models' | 'servers'>('stage');
   const [memoryTitleDraft, setMemoryTitleDraft] = useState('');
+  const [memoryRoomScope, setMemoryRoomScope] = useState<'stage' | 'private'>('stage');
+  const [memoryRoomFilter, setMemoryRoomFilter] = useState<'all' | 'stage' | 'private'>('all');
   const [clearAfterMemorySave, setClearAfterMemorySave] = useState(false);
   const [expandedMemoryId, setExpandedMemoryId] = useState<string | null>(null);
   const [memoryFeedback, setMemoryFeedback] = useState('');
@@ -389,7 +399,10 @@ export function DesktopOsView({
     }
   });
   const [sceneTitleDraft, setSceneTitleDraft] = useState('');
+  const [scenesRoomScope, setScenesRoomScope] = useState<'stage' | 'private'>('stage');
+  const [scenesRoomFilter, setScenesRoomFilter] = useState<'all' | 'stage' | 'private'>('all');
   const [sceneFeedback, setSceneFeedback] = useState('');
+  const [kokoroStatusNote, setKokoroStatusNote] = useState('');
   const [isRecordingScene, setIsRecordingScene] = useState(false);
   const [recElapsedMs, setRecElapsedMs] = useState(0);
   const [recEventCount, setRecEventCount] = useState(0);
@@ -589,6 +602,7 @@ export function DesktopOsView({
       title: sceneTitleDraft,
       initialStageBg: stageBg,
       initialBlocking: typeof activeBlocking === 'string' ? activeBlocking : 'gallery',
+      roomId: scenesRoomScope,
     });
     recDraftRef.current = draft;
     recEventsRef.current = [];
@@ -597,7 +611,7 @@ export function DesktopOsView({
     setRecEventCount(0);
     setIsRecordingScene(true);
     setSceneTitleDraft('');
-    setSceneFeedback(`Recording "${draft.title}"…`);
+    setSceneFeedback(`Recording ${scenesRoomScope === 'private' ? 'Private' : 'Stage'} take "${draft.title}"…`);
     setViewMode('stage');
   };
 
@@ -1211,8 +1225,30 @@ export function DesktopOsView({
         rows.push({ label: `${c.name} (llama.cpp)`, detail: 'Offline (sim)', ok: false });
       }
     }
+    resetKokoroAvailabilityCache();
+    const kokoroEp = characters.find((c) => c.voice.engine === 'kokoro' && c.voice.kokoroEndpoint)?.voice.kokoroEndpoint
+      || services.kokoroEndpoint
+      || 'http://127.0.0.1:8880';
+    const kokoroOk = await probeKokoroAvailability(kokoroEp);
+    rows.push({
+      label: 'Kokoro TTS (/api/audio/kokoro)',
+      detail: kokoroOk ? 'Online (Web Audio)' : 'Offline (browser fallback cached)',
+      ok: kokoroOk,
+    });
+    setKokoroStatusNote(kokoroOk ? `Kokoro online at ${kokoroEp}` : 'Kokoro offline — using browser speech fallback until rechecked.');
+
     setProbeRows(rows);
     setProbing(false);
+  };
+
+  const recheckKokoroOnly = async () => {
+    resetKokoroAvailabilityCache();
+    const kokoroEp = characters.find((c) => c.voice.engine === 'kokoro' && c.voice.kokoroEndpoint)?.voice.kokoroEndpoint
+      || services.kokoroEndpoint
+      || 'http://127.0.0.1:8880';
+    setKokoroStatusNote('Checking Kokoro TTS…');
+    const ok = await probeKokoroAvailability(kokoroEp);
+    setKokoroStatusNote(ok ? `Kokoro online at ${kokoroEp}` : 'Kokoro offline — fallback cached (no repeated 503s).');
   };
 
   const downloadLaunchScript = () => {
@@ -1701,6 +1737,7 @@ export function DesktopOsView({
     });
     canvasFrameStateRef.current = {
       stageBg,
+      stageCustomBg,
       viewportW: Math.max(320, stageSize.width || 1020),
       viewportH: Math.max(240, stageSize.height || 640),
       tiles: stageWindows.map((w, idx) => {
@@ -1726,6 +1763,10 @@ export function DesktopOsView({
           speaking: w.speaking && !w.muted,
           camera: getTileCameraState(w.windowId, activeSpot),
           mouthOpen: w.speaking && !w.muted ? Math.max(0.22, Math.min(1, 0.35 + amp * 1.1)) : 0.08,
+          idleAnimation: c?.appearance.idleAnimation ?? 'breathing',
+          earStyle: c?.appearance.skeleton?.earStyle ?? 'none',
+          tailStyle: c?.appearance.skeleton?.tailStyle ?? 'none',
+          habitatLabel: c?.appearance.habitat?.label ?? '',
         };
       }),
       caption:
@@ -2910,13 +2951,33 @@ export function DesktopOsView({
                       Local Stage Memory
                     </p>
                     <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
-                      Save a compact JSON digest of this session so agents recall topics and their prior notes alongside .rigforge RAG next launch.
+                      Save a compact JSON digest scoped to Main Stage or Private Crew so each room recalls only its own prior context.
                     </p>
+                    <div className="flex items-center gap-1.5" role="group" aria-label="Memory save room scope">
+                      {(['stage', 'private'] as const).map((rm) => (
+                        <button
+                          key={rm}
+                          type="button"
+                          data-testid={`memory-scope-${rm}`}
+                          aria-pressed={memoryRoomScope === rm}
+                          onClick={() => setMemoryRoomScope(rm)}
+                          className={`flex-1 rounded border px-2 py-1 text-[11px] font-semibold transition-colors ${
+                            memoryRoomScope === rm
+                              ? rm === 'private'
+                                ? 'border-amber-500 bg-amber-500/20 text-amber-700 dark:text-amber-200'
+                                : 'border-blue-500 bg-blue-600 text-white'
+                              : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                          }`}
+                        >
+                          {rm === 'stage' ? 'Main Stage' : 'Private Crew'}
+                        </button>
+                      ))}
+                    </div>
                     <input
                       type="text"
                       value={memoryTitleDraft}
                       onChange={(e) => setMemoryTitleDraft(e.target.value)}
-                      placeholder="Session title (optional)…"
+                      placeholder={memoryRoomScope === 'private' ? 'Private digest title (optional)…' : 'Session title (optional)…'}
                       aria-label="Session memory title"
                       className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs dark:border-slate-700 dark:bg-slate-950"
                     />
@@ -2927,16 +2988,16 @@ export function DesktopOsView({
                           checked={clearAfterMemorySave}
                           onChange={(e) => setClearAfterMemorySave(e.target.checked)}
                         />
-                        Clear stream after saving
+                        Clear {memoryRoomScope === 'private' ? 'private' : 'stage'} stream after saving
                       </label>
                       <button
                         type="button"
                         data-testid="memory-save-btn"
                         onClick={() => {
-                          const saved = onSaveSessionMemory(memoryTitleDraft, clearAfterMemorySave);
+                          const saved = onSaveSessionMemory(memoryTitleDraft, clearAfterMemorySave, memoryRoomScope);
                           setMemoryTitleDraft('');
                           setExpandedMemoryId(saved.id);
-                          setMemoryFeedback(`Saved "${saved.title}"`);
+                          setMemoryFeedback(`Saved ${memoryRoomScope === 'private' ? 'Private' : 'Stage'} digest "${saved.title}"`);
                         }}
                         className="inline-flex items-center gap-1.5 rounded-md bg-emerald-600 px-3 py-1.5 font-semibold text-white hover:bg-emerald-500"
                       >
@@ -2952,9 +3013,31 @@ export function DesktopOsView({
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                      Saved Digests ({memories.length})
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        Saved ({memories.filter((m) => memoryRoomFilter === 'all' || (m.roomId === 'private' ? 'private' : 'stage') === memoryRoomFilter).length})
+                      </span>
+                      <div className="flex items-center rounded border border-slate-300 p-0.5 text-[10px] dark:border-slate-700">
+                        {(['all', 'stage', 'private'] as const).map((flt) => (
+                          <button
+                            key={flt}
+                            type="button"
+                            data-testid={`memory-filter-${flt}`}
+                            aria-pressed={memoryRoomFilter === flt}
+                            onClick={() => setMemoryRoomFilter(flt)}
+                            className={`rounded px-1.5 py-0.5 font-semibold capitalize ${
+                              memoryRoomFilter === flt
+                                ? flt === 'private'
+                                  ? 'bg-amber-500/25 text-amber-700 dark:text-amber-200'
+                                  : 'bg-blue-600 text-white'
+                                : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            {flt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -3017,21 +3100,32 @@ export function DesktopOsView({
                     </div>
                   </div>
 
-                  {memories.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-[11px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
-                      No saved stage memories yet. Click End &amp; Save Session after a run.
-                    </div>
-                  ) : (
+                  {(() => {
+                    const filteredMemories = memories.filter(
+                      (m) => memoryRoomFilter === 'all' || (m.roomId === 'private' ? 'private' : 'stage') === memoryRoomFilter,
+                    );
+                    if (filteredMemories.length === 0) {
+                      return (
+                        <div className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-[11px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                          No saved {memoryRoomFilter === 'all' ? 'stage' : memoryRoomFilter} memories yet. Click End &amp; Save Session after a run.
+                        </div>
+                      );
+                    }
+                    return (
                     <div className="space-y-2">
-                      {memories.map((mem) => {
+                      {filteredMemories.map((mem) => {
                         const expanded = expandedMemoryId === mem.id;
+                        const memRoom = mem.roomId === 'private' ? 'private' : 'stage';
                         return (
                           <div
                             key={mem.id}
                             data-testid="memory-item"
+                            data-room={memRoom}
                             className={`rounded-lg border p-2.5 transition-colors ${
                               mem.enabled
-                                ? 'border-emerald-500/40 bg-emerald-500/5'
+                                ? memRoom === 'private'
+                                  ? 'border-amber-500/40 bg-amber-500/5'
+                                  : 'border-emerald-500/40 bg-emerald-500/5'
                                 : 'border-slate-200 bg-slate-50/40 opacity-70 dark:border-slate-800 dark:bg-slate-900/40'
                             }`}
                           >
@@ -3041,9 +3135,20 @@ export function DesktopOsView({
                                 onClick={() => setExpandedMemoryId(expanded ? null : mem.id)}
                                 className="min-w-0 flex-1 text-left"
                               >
-                                <p className="truncate font-semibold text-slate-800 dark:text-slate-100">
-                                  {mem.title}
-                                </p>
+                                <div className="flex items-center gap-1.5">
+                                  <span
+                                    className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-semibold uppercase ${
+                                      memRoom === 'private'
+                                        ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                                        : 'bg-blue-500/20 text-blue-700 dark:text-blue-300'
+                                    }`}
+                                  >
+                                    {memRoom}
+                                  </span>
+                                  <p className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                                    {mem.title}
+                                  </p>
+                                </div>
                                 <p className="mt-0.5 font-mono text-[10px] text-slate-500">
                                   {mem.createdAt.slice(0, 10)} · {mem.eventCount} events · {mem.cast.length} agents
                                 </p>
@@ -3095,7 +3200,8 @@ export function DesktopOsView({
                         );
                       })}
                     </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
 
@@ -3203,12 +3309,33 @@ export function DesktopOsView({
                     <p className="text-[11px] leading-relaxed text-slate-500 dark:text-slate-400">
                       Capture stage background shifts, blocking changes, spotlight cues, broadcasts, and speeches as a lightweight .scene.json timeline.
                     </p>
+                    <div className="flex items-center gap-1.5" role="group" aria-label="Scene take room scope">
+                      {(['stage', 'private'] as const).map((rm) => (
+                        <button
+                          key={rm}
+                          type="button"
+                          disabled={isRecordingScene}
+                          data-testid={`scenes-scope-${rm}`}
+                          aria-pressed={scenesRoomScope === rm}
+                          onClick={() => setScenesRoomScope(rm)}
+                          className={`flex-1 rounded border px-2 py-1 text-[11px] font-semibold transition-colors disabled:opacity-60 ${
+                            scenesRoomScope === rm
+                              ? rm === 'private'
+                                ? 'border-amber-500 bg-amber-500/20 text-amber-700 dark:text-amber-200'
+                                : 'border-blue-500 bg-blue-600 text-white'
+                              : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300'
+                          }`}
+                        >
+                          {rm === 'stage' ? 'Main Stage' : 'Private Crew'}
+                        </button>
+                      ))}
+                    </div>
                     <input
                       type="text"
                       value={sceneTitleDraft}
                       onChange={(e) => setSceneTitleDraft(e.target.value)}
                       disabled={isRecordingScene}
-                      placeholder="Scene take title (optional)…"
+                      placeholder={scenesRoomScope === 'private' ? 'Private take title (optional)…' : 'Scene take title (optional)…'}
                       aria-label="Scene recording title"
                       className="w-full rounded-md border border-slate-300 bg-white px-2.5 py-1.5 text-xs disabled:opacity-50 dark:border-slate-700 dark:bg-slate-950"
                     />
@@ -3243,9 +3370,31 @@ export function DesktopOsView({
                   </div>
 
                   <div className="flex flex-wrap items-center justify-between gap-2">
-                    <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
-                      Saved Scenes ({scenes.length})
-                    </span>
+                    <div className="flex items-center gap-1.5">
+                      <span className="text-[11px] font-semibold uppercase tracking-wide text-slate-500">
+                        Scenes ({scenes.filter((s) => scenesRoomFilter === 'all' || (s.roomId === 'private' ? 'private' : 'stage') === scenesRoomFilter).length})
+                      </span>
+                      <div className="flex items-center rounded border border-slate-300 p-0.5 text-[10px] dark:border-slate-700">
+                        {(['all', 'stage', 'private'] as const).map((flt) => (
+                          <button
+                            key={flt}
+                            type="button"
+                            data-testid={`scenes-filter-${flt}`}
+                            aria-pressed={scenesRoomFilter === flt}
+                            onClick={() => setScenesRoomFilter(flt)}
+                            className={`rounded px-1.5 py-0.5 font-semibold capitalize ${
+                              scenesRoomFilter === flt
+                                ? flt === 'private'
+                                  ? 'bg-amber-500/25 text-amber-700 dark:text-amber-200'
+                                  : 'bg-blue-600 text-white'
+                                : 'text-slate-500 hover:text-slate-800 dark:hover:text-slate-200'
+                            }`}
+                          >
+                            {flt}
+                          </button>
+                        ))}
+                      </div>
+                    </div>
                     <div className="flex items-center gap-1.5">
                       <button
                         type="button"
@@ -3293,23 +3442,44 @@ export function DesktopOsView({
                     </div>
                   </div>
 
-                  {scenes.length === 0 ? (
-                    <div className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-[11px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
-                      No recorded scenes yet. Click Record Scene to capture a live stage take.
-                    </div>
-                  ) : (
+                  {(() => {
+                    const filteredScenes = scenes.filter(
+                      (s) => scenesRoomFilter === 'all' || (s.roomId === 'private' ? 'private' : 'stage') === scenesRoomFilter,
+                    );
+                    if (filteredScenes.length === 0) {
+                      return (
+                        <div className="rounded-lg border border-dashed border-slate-300 p-4 text-center text-[11px] text-slate-500 dark:border-slate-700 dark:text-slate-400">
+                          No recorded {scenesRoomFilter === 'all' ? '' : `${scenesRoomFilter} `}scenes yet. Click Record Scene to capture a live take.
+                        </div>
+                      );
+                    }
+                    return (
                     <div className="space-y-2">
-                      {scenes.map((sc) => (
+                      {filteredScenes.map((sc) => {
+                        const scRoom = sc.roomId === 'private' ? 'private' : 'stage';
+                        return (
                         <div
                           key={sc.id}
                           data-testid="scene-item"
+                          data-room={scRoom}
                           className="rounded-lg border border-slate-200 bg-white/70 p-2.5 dark:border-slate-800 dark:bg-slate-900/60"
                         >
                           <div className="flex items-start justify-between gap-2">
                             <div className="min-w-0 flex-1">
-                              <p className="truncate font-semibold text-slate-800 dark:text-slate-100">
-                                {sc.title}
-                              </p>
+                              <div className="flex items-center gap-1.5">
+                                <span
+                                  className={`shrink-0 rounded px-1 py-0.5 text-[9px] font-semibold uppercase ${
+                                    scRoom === 'private'
+                                      ? 'bg-amber-500/20 text-amber-700 dark:text-amber-300'
+                                      : 'bg-blue-500/20 text-blue-700 dark:text-blue-300'
+                                  }`}
+                                >
+                                  {scRoom}
+                                </span>
+                                <p className="truncate font-semibold text-slate-800 dark:text-slate-100">
+                                  {sc.title}
+                                </p>
+                              </div>
                               <p className="mt-0.5 font-mono text-[10px] text-slate-500">
                                 {formatSceneTime(sc.durationMs)} · {sc.events.length} events · {sc.initialBlocking}
                               </p>
@@ -3356,9 +3526,11 @@ export function DesktopOsView({
                             </div>
                           </div>
                         </div>
-                      ))}
+                        );
+                      })}
                     </div>
-                  )}
+                    );
+                  })()}
                 </div>
               )}
 
@@ -3560,6 +3732,14 @@ export function DesktopOsView({
                     </button>
                     <button
                       type="button"
+                      data-testid="recheck-kokoro-btn"
+                      onClick={() => void recheckKokoroOnly()}
+                      className="rounded-lg border border-slate-300 px-3 py-1.5 font-semibold dark:border-slate-700"
+                    >
+                      Recheck Kokoro
+                    </button>
+                    <button
+                      type="button"
                       onClick={downloadLaunchScript}
                       className="inline-flex items-center gap-1 rounded-lg border border-slate-300 px-3 py-1.5 font-semibold dark:border-slate-700"
                     >
@@ -3567,6 +3747,12 @@ export function DesktopOsView({
                       Download .sh
                     </button>
                   </div>
+
+                  {kokoroStatusNote && (
+                    <p className="text-[11px] text-slate-500 dark:text-slate-400" role="status">
+                      {kokoroStatusNote}
+                    </p>
+                  )}
 
                   {probeRows.length > 0 && (
                     <div className="space-y-1.5">
@@ -3646,6 +3832,10 @@ export function DesktopOsView({
               void onSpeak(winId, text, true);
             }}
             onPromoteToStage={(winId) => onMoveWindowToRoom(winId, 'stage')}
+            onPitchToStage={(text) => {
+              if (roomLayout === 'private') setRoomLayout('split');
+              void handleStageBroadcastSubmit(text, 'broadcast', 'all');
+            }}
             onToggleWindowMute={onToggleMute}
             onRemoveWindow={onRemoveWindow}
             onMountIntoPrivate={(charId) => onMountCharacter(charId, 'private')}

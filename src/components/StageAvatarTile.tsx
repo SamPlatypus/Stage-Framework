@@ -21,6 +21,7 @@ interface StageAvatarTileProps {
   latestSpeechText: string;
   bounds: { x: number; y: number; w: number; h: number; z: number };
   layout?: 'absolute' | 'grid';
+  compact?: boolean;
   testIdPrefix?: string;
   spatialMix?: SpatialMix;
   spatialEnabled?: boolean;
@@ -46,6 +47,7 @@ export function StageAvatarTile({
   latestSpeechText,
   bounds,
   layout = 'absolute',
+  compact = false,
   testIdPrefix = 'stage-tile',
   spatialMix,
   spatialEnabled = true,
@@ -131,8 +133,8 @@ export function StageAvatarTile({
     skeleton.tailStyle !== 'none' && idleKind === 'tail-flick' ? 'anim-idle-tail-flick' : '';
 
   const isGrid = layout === 'grid';
-  const isCompactWidth = isGrid ? bounds.w < 260 : bounds.w < 275;
-  const isCompactHeight = isGrid ? bounds.h < 220 : bounds.h < 215;
+  const isCompactWidth = compact || (isGrid ? bounds.w < 260 : bounds.w < 275);
+  const isCompactHeight = compact || (isGrid ? bounds.h < 220 : bounds.h < 215);
 
   const computedOpacity =
     cameraState === 'dimmed' ? 0.42 : isDucked ? 0.76 : 1;
@@ -154,11 +156,14 @@ export function StageAvatarTile({
       data-queue-pos={String(queuePosition)}
       data-camera={cameraState}
       data-idle={idleKind}
+      data-compact={compact ? 'true' : 'false'}
       aria-label={`${character.name} ${isGrid ? 'private crew' : 'stage'} tile`}
       onPointerDown={onFocus}
       className={`group flex flex-col overflow-hidden rounded-2xl border bg-[#0E131B] text-slate-100 transition-all duration-200 ${
         isGrid
-          ? 'relative h-full min-h-[220px] w-full'
+          ? compact
+            ? 'relative h-full min-h-[154px] w-full'
+            : 'relative h-full min-h-[220px] w-full'
           : 'max-md:!static max-md:!h-[300px] max-md:!w-full md:absolute'
       }`}
       style={{
@@ -194,9 +199,9 @@ export function StageAvatarTile({
       {/* Draggable / Subtle Header */}
       <div
         onPointerDown={onStartDrag}
-        className={`flex h-8 shrink-0 select-none items-center justify-between gap-1.5 px-3 pt-1.5 text-[11px] text-slate-300/90 ${
-          onStartDrag ? 'cursor-move' : ''
-        }`}
+        className={`flex shrink-0 select-none items-center justify-between gap-1.5 text-[11px] text-slate-300/90 ${
+          compact ? 'h-6 px-2.5 pt-1' : 'h-8 px-3 pt-1.5'
+        } ${onStartDrag ? 'cursor-move' : ''}`}
       >
         <span className="min-w-0 truncate font-mono text-[10px] tracking-wide text-slate-300/80">
           {habitat.label}
@@ -285,14 +290,14 @@ export function StageAvatarTile({
       </div>
 
       {/* Central Avatar Render + Skeleton + Viseme Lip-Sync */}
-      <div className="relative flex min-h-0 flex-1 flex-col items-center justify-center px-4 py-4">
+      <div className={`relative flex min-h-0 flex-1 flex-col items-center justify-center ${compact ? 'px-2 py-2' : 'px-4 py-4'}`}>
         <div className={`relative flex items-center justify-center ${bodyIdleClass}`}>
           {/* Optional Tail / Cable Skeleton Accessory */}
           {skeleton.tailStyle !== 'none' && (
             <svg
               aria-hidden="true"
               viewBox="0 0 64 40"
-              className={`pointer-events-none absolute -right-11 bottom-2 h-9 w-12 opacity-90 ${tailIdleClass}`}
+              className={`pointer-events-none absolute opacity-90 ${compact ? '-right-8 bottom-1 h-7 w-9' : '-right-11 bottom-2 h-9 w-12'} ${tailIdleClass}`}
             >
               {skeleton.tailStyle === 'cable' ? (
                 <path
@@ -315,16 +320,16 @@ export function StageAvatarTile({
 
           {/* Optional Antenna / Ear Fin Skeleton Accessory */}
           {skeleton.earStyle !== 'none' && (
-            <div className={`pointer-events-none absolute -top-4 left-1/2 flex -translate-x-1/2 items-end gap-10 ${earIdleClass}`}>
+            <div className={`pointer-events-none absolute left-1/2 flex -translate-x-1/2 items-end ${compact ? '-top-3 gap-7' : '-top-4 gap-10'} ${earIdleClass}`}>
               {skeleton.earStyle === 'antenna' ? (
                 <>
-                  <span className="block h-4 w-0.5 rounded-full" style={{ backgroundColor: habitat.accentHex }} />
-                  <span className="block h-5 w-0.5 rounded-full" style={{ backgroundColor: habitat.accentHex }} />
+                  <span className={`block w-0.5 rounded-full ${compact ? 'h-3' : 'h-4'}`} style={{ backgroundColor: habitat.accentHex }} />
+                  <span className={`block w-0.5 rounded-full ${compact ? 'h-3.5' : 'h-5'}`} style={{ backgroundColor: habitat.accentHex }} />
                 </>
               ) : (
                 <>
-                  <span className="block h-3.5 w-3 rounded-t-full border border-b-0" style={{ borderColor: habitat.accentHex, backgroundColor: `${habitat.accentHex}33` }} />
-                  <span className="block h-3.5 w-3 rounded-t-full border border-b-0" style={{ borderColor: habitat.accentHex, backgroundColor: `${habitat.accentHex}33` }} />
+                  <span className={`block rounded-t-full border border-b-0 ${compact ? 'h-2.5 w-2.5' : 'h-3.5 w-3'}`} style={{ borderColor: habitat.accentHex, backgroundColor: `${habitat.accentHex}33` }} />
+                  <span className={`block rounded-t-full border border-b-0 ${compact ? 'h-2.5 w-2.5' : 'h-3.5 w-3'}`} style={{ borderColor: habitat.accentHex, backgroundColor: `${habitat.accentHex}33` }} />
                 </>
               )}
             </div>
@@ -333,13 +338,15 @@ export function StageAvatarTile({
           {/* Portrait Frame */}
           <div
             className={`relative shrink-0 overflow-hidden rounded-full border-2 bg-slate-900 ${
-              isCompactHeight
-                ? 'h-[76px] w-[76px]'
-                : isCompactWidth
-                  ? 'h-[100px] w-[100px]'
-                  : bounds.w >= 410 && bounds.h >= 420
-                    ? 'h-[168px] w-[168px]'
-                    : 'h-[120px] w-[120px] sm:h-[132px] sm:w-[132px]'
+              compact
+                ? 'h-[64px] w-[64px]'
+                : isCompactHeight
+                  ? 'h-[76px] w-[76px]'
+                  : isCompactWidth
+                    ? 'h-[100px] w-[100px]'
+                    : bounds.w >= 410 && bounds.h >= 420
+                      ? 'h-[168px] w-[168px]'
+                      : 'h-[120px] w-[120px] sm:h-[132px] sm:w-[132px]'
             }`}
             style={{
               borderColor: habitat.accentHex,
@@ -383,10 +390,10 @@ export function StageAvatarTile({
       </div>
 
       {/* Tile Footer: Name Label + Mute / Speak Controls */}
-      <div className="flex shrink-0 items-center justify-between gap-2 bg-slate-950/65 px-3 py-2 backdrop-blur-md">
+      <div className={`flex shrink-0 items-center justify-between gap-2 bg-slate-950/65 backdrop-blur-md ${compact ? 'px-2.5 py-1.5' : 'px-3 py-2'}`}>
         <div className="min-w-0">
-          <p className="truncate text-sm font-semibold text-white">{character.name}</p>
-          <p className="truncate text-[11px] text-slate-400">
+          <p className={`truncate font-semibold text-white ${compact ? 'text-xs' : 'text-sm'}`}>{character.name}</p>
+          <p className={`truncate text-slate-400 ${compact ? 'text-[10px]' : 'text-[11px]'}`}>
             {character.role === 'director' ? 'Director' : 'Friendbot'} · {character.model.modelClass}
           </p>
         </div>
@@ -398,9 +405,11 @@ export function StageAvatarTile({
             onClick={onSpeakSample}
             aria-label={`Speak line as ${character.name}`}
             title="Play voice & viseme lip-sync"
-            className="inline-flex h-8 items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/90 px-2 text-[11px] font-medium text-slate-200 transition-colors hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-40"
+            className={`inline-flex items-center gap-1 rounded-lg border border-slate-700 bg-slate-900/90 text-[11px] font-medium text-slate-200 transition-colors hover:border-slate-500 disabled:cursor-not-allowed disabled:opacity-40 ${
+              compact ? 'h-6 px-1.5' : 'h-8 px-2'
+            }`}
           >
-            <MessageSquare className="h-3.5 w-3.5" aria-hidden="true" />
+            <MessageSquare className={compact ? 'h-3 w-3' : 'h-3.5 w-3.5'} aria-hidden="true" />
             {!isCompactWidth && <span>Speak</span>}
           </button>
 
@@ -409,13 +418,15 @@ export function StageAvatarTile({
             onClick={onToggleMute}
             aria-label={runtime.muted ? `Unmute ${character.name}` : `Mute ${character.name}`}
             title={runtime.muted ? 'Unmute agent TTS' : 'Mute agent TTS'}
-            className={`flex h-8 w-8 items-center justify-center rounded-lg border transition-colors ${
+            className={`flex items-center justify-center rounded-lg border transition-colors ${
+              compact ? 'h-6 w-6' : 'h-8 w-8'
+            } ${
               runtime.muted
                 ? 'border-rose-500/60 bg-rose-500/20 text-rose-300'
                 : 'border-slate-700 bg-slate-900/90 text-slate-200 hover:border-slate-500'
             }`}
           >
-            {runtime.muted ? <VolumeX className="h-4 w-4" /> : <Volume2 className="h-4 w-4" />}
+            {runtime.muted ? <VolumeX className={compact ? 'h-3.5 w-3.5' : 'h-4 w-4'} /> : <Volume2 className={compact ? 'h-3.5 w-3.5' : 'h-4 w-4'} />}
           </button>
         </div>
       </div>

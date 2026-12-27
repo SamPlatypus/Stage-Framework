@@ -14,6 +14,8 @@
   let stageBusMuted = false;
   let privateBusMuted = false;
   let privateTranscriptOpen = false;
+  let privateDensityMode = 'auto'; // 'auto' | 'compact' | 'standard'
+  let lastSpeechRoom = null;
   let webmMode = 'canvas';
   let isRecordingWebm = false;
   let webmRecorder = null;
@@ -51,9 +53,13 @@
   let pinnedSpotlightId = null;
   let customBlockingPresets = [];
   let memories = [];
+  let memoryRoomScope = 'stage';
+  let memoryRoomFilter = 'all';
   let expandedMemoryId = null;
   let memoryFeedbackText = '';
   let scenes = [];
+  let scenesRoomScope = 'stage';
+  let scenesRoomFilter = 'all';
   let sceneFeedbackText = '';
   let isRecordingScene = false;
   let recDraft = null;
@@ -67,7 +73,7 @@
   let replayLastMs = -1;
   let replayTimerId = null;
   let liveCaption = null; // { speakerName, accentHex, text, isInterim }
-  const speakingState = new Map(); // windowId -> { startedAt, durationMs, timerId, text }
+  const speakingState = new Map(); // windowId -> { startedAt, durationMs, timerId, text, roomId }
   let visemeRaf = null;
 
   const MEM_STOP_WORDS = new Set([
@@ -104,27 +110,30 @@
     return `${clean.slice(0, Math.max(1, maxLen - 1)).trimEnd()}…`;
   }
 
-  function buildSessionDigestStandalone(customTitle) {
+  function buildSessionDigestStandalone(customTitle, roomId) {
+    const scopedRoom = roomId === 'private' ? 'private' : 'stage';
     const nowIso = new Date().toISOString();
     const dialogue = [];
-    windows.forEach((w) => {
-      const c = findChar(w.characterId);
-      w.messages.forEach((m) => {
-        if (m.role === 'user' || m.role === 'agent' || (m.role === 'system' && m.sender === 'Director Broadcast')) {
-          dialogue.push({ winId: w.windowId, charId: w.characterId, name: c ? c.name : m.sender, role: m.role, text: m.text });
-        }
+    windows
+      .filter((w) => getRoomId(w) === scopedRoom)
+      .forEach((w) => {
+        const c = findChar(w.characterId);
+        w.messages.forEach((m) => {
+          if (m.role === 'user' || m.role === 'agent' || (m.role === 'system' && m.sender === 'Director Broadcast')) {
+            dialogue.push({ winId: w.windowId, charId: w.characterId, name: c ? c.name : m.sender, role: m.role, text: m.text });
+          }
+        });
       });
-    });
 
     const userPrompts = dialogue.filter((d) => d.role === 'user' || d.role === 'system');
     const firstPrompt = userPrompts[0] ? userPrompts[0].text : '';
     const latestPrompt = userPrompts.length ? userPrompts[userPrompts.length - 1].text : '';
-    const bClean = (activeBroadcast || '').trim();
+    const bClean = (scopedRoom === 'private' ? privateBroadcast : activeBroadcast || '').trim();
     const title =
       (customTitle && customTitle.trim()) ||
       (bClean ? truncateMem(bClean, 48) : '') ||
       (firstPrompt ? truncateMem(firstPrompt, 48) : '') ||
-      `Stage Session ${nowIso.slice(0, 10)}`;
+      `${scopedRoom === 'private' ? 'Private Crew' : 'Stage Session'} ${nowIso.slice(0, 10)}`;
 
     const counts = new Map();
     [bClean, ...dialogue.slice(-24).map((d) => d.text)].forEach((raw) => {
@@ -152,7 +161,7 @@
     if (bClean) parts.push(`Broadcast cue: "${truncateMem(bClean, 90)}".`);
     if (latestPrompt && latestPrompt !== bClean) parts.push(`Latest topic: "${truncateMem(latestPrompt, 90)}".`);
     if (cast.length) parts.push(`Cast (${cast.map((c) => c.name).join(', ')}) wrapped with ${dialogue.length} turns.`);
-    else parts.push(`Captured ${dialogue.length} stage turns.`);
+    else parts.push(`Captured ${dialogue.length} ${scopedRoom} turns.`);
     if (topics.length) parts.push(`Key terms: ${topics.join(', ')}.`);
 
     return {
@@ -165,11 +174,15 @@
       cast,
       eventCount: dialogue.length,
       enabled: true,
+      roomId: scopedRoom,
     };
   }
 
-  function buildMemoryContextBlockStandalone(characterId) {
-    const active = memories.filter((m) => m.enabled).slice(0, 3);
+  function buildMemoryContextBlockStandalone(characterId, roomId) {
+    const targetRoom = roomId === 'private' ? 'private' : roomId === 'stage' ? 'stage' : null;
+    const active = memories
+      .filter((m) => m.enabled && (!targetRoom || (m.roomId === 'private' ? 'private' : 'stage') === targetRoom))
+      .slice(0, 3);
     if (!active.length) return { block: '', title: '' };
     const lines = active.map((d) => {
       const dateLabel = String(d.createdAt || '').slice(0, 10);
@@ -192,11 +205,30 @@
     const clearAllBtn = document.getElementById('memory-clear-all-btn');
     const fb = document.getElementById('memory-feedback');
     const list = document.getElementById('memory-list');
+    const scopeStageBtn = document.getElementById('memory-scope-stage');
+    const scopePrivateBtn = document.getElementById('memory-scope-private');
     const activeCount = memories.filter((m) => m.enabled).length;
+    const filtered = memories.filter(
+      (m) => memoryRoomFilter === 'all' || (m.roomId === 'private' ? 'private' : 'stage') === memoryRoomFilter,
+    );
+
+    if (scopeStageBtn) {
+      scopeStageBtn.classList.toggle('active', memoryRoomScope === 'stage');
+      scopeStageBtn.setAttribute('aria-pressed', String(memoryRoomScope === 'stage'));
+    }
+    if (scopePrivateBtn) {
+      scopePrivateBtn.classList.toggle('active', memoryRoomScope === 'private');
+      scopePrivateBtn.setAttribute('aria-pressed', String(memoryRoomScope === 'private'));
+    }
+    document.querySelectorAll('[data-mem-filter]').forEach((btn) => {
+      const f = btn.getAttribute('data-mem-filter');
+      btn.classList.toggle('active', f === memoryRoomFilter);
+      btn.setAttribute('aria-pressed', String(f === memoryRoomFilter));
+    });
 
     if (tabBtn) tabBtn.textContent = memories.length ? `Memory (${memories.length})` : 'Memory';
     if (summaryEl) summaryEl.textContent = `${activeCount} active digest${activeCount === 1 ? '' : 's'} injected on next turn`;
-    if (countLabel) countLabel.textContent = `Saved Digests (${memories.length})`;
+    if (countLabel) countLabel.textContent = `Saved (${filtered.length})`;
     if (exportBtn) exportBtn.disabled = memories.length === 0;
     if (clearAllBtn) clearAllBtn.hidden = memories.length === 0;
     if (fb) {
@@ -204,13 +236,14 @@
       fb.textContent = memoryFeedbackText;
     }
     if (!list) return;
-    if (!memories.length) {
-      list.innerHTML = '<div class="muted small" style="text-align:center;padding:14px;border:1px dashed var(--border);border-radius:8px;margin:0">No saved stage memories yet. Click End &amp; Save Session after a run.</div>';
+    if (!filtered.length) {
+      list.innerHTML = `<div class="muted small" style="text-align:center;padding:14px;border:1px dashed var(--border);border-radius:8px;margin:0">No saved ${memoryRoomFilter === 'all' ? 'stage' : memoryRoomFilter} memories yet. Click End &amp; Save Session after a run.</div>`;
       return;
     }
-    list.innerHTML = memories
+    list.innerHTML = filtered
       .map((mem) => {
         const exp = expandedMemoryId === mem.id;
+        const mRoom = mem.roomId === 'private' ? 'private' : 'stage';
         const details = exp
           ? `<div class="memory-card-details">
               ${mem.topics && mem.topics.length ? `<div class="mono" style="font-size:10px">Topics: ${escapeHtml(mem.topics.join(' · '))}</div>` : ''}
@@ -218,10 +251,10 @@
             </div>`
           : '';
         return `
-          <div class="memory-card ${mem.enabled ? '' : 'off'}" data-memory-card="${escapeHtml(mem.id)}">
+          <div class="memory-card ${mem.enabled ? '' : 'off'}" data-memory-card="${escapeHtml(mem.id)}" data-room="${mRoom}">
             <div class="memory-card-head">
               <div>
-                <button type="button" class="memory-card-title" data-mem-expand="${escapeHtml(mem.id)}">${escapeHtml(mem.title)}</button>
+                <button type="button" class="memory-card-title" data-mem-expand="${escapeHtml(mem.id)}"><span class="room-badge ${mRoom === 'private' ? 'private' : ''}">${mRoom}</span>${escapeHtml(mem.title)}</button>
                 <div class="memory-card-meta mono">${escapeHtml(String(mem.createdAt || '').slice(0, 10))} · ${mem.eventCount || 0} turns · ${(mem.cast || []).length} agents</div>
               </div>
               <div class="row" style="gap:4px">
@@ -441,12 +474,13 @@
       createdAt: new Date().toISOString(),
       initialStageBg: stageBg,
       initialBlocking: ['gallery', 'panel', 'director-center', 'one-on-one'].includes(activeBlocking) ? activeBlocking : 'gallery',
+      roomId: scenesRoomScope,
     };
     recEvents = [];
     recStartedAt = Date.now();
     isRecordingScene = true;
     if (titleInp) titleInp.value = '';
-    sceneFeedbackText = `Recording "${title}"…`;
+    sceneFeedbackText = `Recording ${scenesRoomScope === 'private' ? 'Private' : 'Stage'} take "${title}"…`;
     if (recTimerId !== null) clearInterval(recTimerId);
     recTimerId = setInterval(() => {
       if (!isRecordingScene) return;
@@ -628,8 +662,64 @@
     }
   }
 
+  function toggleStageBroadcast(force) {
+    stageBroadcastOpen = typeof force === 'boolean' ? force : !stageBroadcastOpen;
+    const bar = document.getElementById('stage-broadcast-bar');
+    const btn = document.getElementById('stage-broadcast-btn');
+    if (bar) bar.hidden = !stageBroadcastOpen;
+    if (btn) {
+      btn.classList.toggle('active', stageBroadcastOpen);
+      btn.setAttribute('aria-pressed', String(stageBroadcastOpen));
+    }
+    if (stageBroadcastOpen) {
+      syncStageBroadcastTargets();
+      document.getElementById('stage-broadcast-text')?.focus();
+    }
+    requestAnimationFrame(fitStageTilesToLayer);
+  }
+
+  async function broadcastToMainStageImmediate(rawText, mode, target) {
+    const text = String(rawText || '').trim();
+    if (!text) return;
+    if (roomLayout === 'private') {
+      roomLayout = 'split';
+      saveRoomPrefs();
+      renderRoomLayout();
+    }
+    if (mode === 'broadcast') {
+      activeBroadcast = text;
+      renderBroadcast();
+      persist();
+    }
+    toggleStageBroadcast(false);
+    liveCaption = {
+      speakerName: mode === 'broadcast' ? 'Director Cue' : 'You',
+      accentHex: theme.accent,
+      text,
+      isInterim: false,
+    };
+    recordSceneEvent({ type: 'broadcast', text });
+    renderCaptions();
+
+    const targets = getStageWindows().filter((w) => target === 'all' || w.windowId === target);
+    const replies = [];
+    for (const win of targets) {
+      const char = findChar(win.characterId);
+      if (!char) continue;
+      await sendMessageToWindow(win, text, mode === 'broadcast', 'stage');
+      const last = [...win.messages].reverse().find((m) => m.role === 'agent');
+      if (last) {
+        replies.push({ windowId: win.windowId, role: char.role, text: last.text });
+      }
+    }
+    if (viewMode === 'stage' && replies.length > 0) {
+      triggerBatchStageSpeech(replies);
+    }
+  }
+
   function renderPrivateCrew() {
     const sub = document.getElementById('private-subtitle');
+    const densityBtn = document.getElementById('private-density-btn');
     const busBtn = document.getElementById('private-bus-mute-btn');
     const banner = document.getElementById('private-broadcast-banner');
     const bannerText = document.getElementById('private-broadcast-text');
@@ -638,11 +728,22 @@
     const targetSel = document.getElementById('private-target-select');
     const eventsEl = document.getElementById('private-events-list');
     const toggleBtn = document.getElementById('private-transcript-toggle');
+    const quickPitchBtn = document.getElementById('private-quick-pitch-btn');
     const previewEl = document.getElementById('private-transcript-preview');
     const caretEl = document.getElementById('private-transcript-caret');
 
     const pWins = getPrivateWindows();
+    const stageWidth = stageEl ? stageEl.getBoundingClientRect().width : 420;
+    const isCompact =
+      privateDensityMode === 'compact' ||
+      (privateDensityMode === 'auto' && pWins.length >= 2 && (stageWidth || 420) < 500);
+
     if (sub) sub.textContent = `Isolated live avatars · ${pWins.length} bot${pWins.length === 1 ? '' : 's'}`;
+    if (densityBtn) {
+      densityBtn.hidden = pWins.length < 2;
+      densityBtn.textContent = isCompact ? 'Fit' : 'Std';
+      densityBtn.classList.toggle('muted', isCompact);
+    }
     if (busBtn) {
       busBtn.classList.toggle('muted', privateBusMuted);
       busBtn.setAttribute('aria-pressed', String(privateBusMuted));
@@ -673,6 +774,8 @@
       targetSel.value = [...targetSel.options].some((o) => o.value === prev) ? prev : 'all';
     }
     if (stageEl) {
+      stageEl.classList.toggle('compact', isCompact);
+      stageEl.dataset.compactGrid = String(isCompact);
       stageEl.innerHTML = '';
       if (!pWins.length) {
         stageEl.innerHTML =
@@ -795,6 +898,11 @@
           : 'Private scratchpad — isolated from Main Stage & WebM'
       }</span>`;
     }
+    const latestAgent = [...privateEvents].reverse().find((e) => e.kind === 'agent') || null;
+    if (quickPitchBtn) {
+      quickPitchBtn.hidden = !latestAgent || privateTranscriptOpen;
+      quickPitchBtn.dataset.pitchText = latestAgent ? latestAgent.text : '';
+    }
     if (eventsEl) {
       eventsEl.hidden = !privateTranscriptOpen;
       if (!privateEvents.length) {
@@ -807,13 +915,26 @@
             <div class="private-event-card ${ev.kind === 'user' ? 'user' : ''}" data-private-event="true">
               <div class="private-event-meta">
                 <strong>${escapeHtml(ev.sender)}</strong>
-                <span class="mono">${escapeHtml(ev.time || '')}</span>
+                <span class="row" style="gap:6px;align-items:center">
+                  ${ev.kind === 'agent' ? `<button type="button" class="private-pitch-btn" data-p-pitch="${escapeHtml(ev.id)}" title="Immediately broadcast to Main Stage">Pitch to Stage</button>` : ''}
+                  <span class="mono">${escapeHtml(ev.time || '')}</span>
+                </span>
               </div>
               <div>${escapeHtml(ev.text)}</div>
             </div>
           `,
           )
           .join('');
+        eventsEl.querySelectorAll('[data-p-pitch]').forEach((btn) => {
+          btn.addEventListener('click', () => {
+            const evId = btn.getAttribute('data-p-pitch');
+            const found = privateEvents.find((item) => item.id === evId);
+            if (found && found.text) {
+              btn.textContent = 'Pitched';
+              void broadcastToMainStageImmediate(found.text, 'broadcast', 'all');
+            }
+          });
+        });
         eventsEl.scrollTop = eventsEl.scrollHeight;
       }
     }
@@ -856,9 +977,69 @@
     ctx.closePath();
   }
 
+  function hexToRgbaCanvas(hex, alpha) {
+    const clean = String(hex || '#60a5fa').trim().replace(/^#/, '');
+    const a = Math.max(0, Math.min(1, alpha));
+    if (clean.length === 3) {
+      const r = parseInt(clean[0] + clean[0], 16);
+      const g = parseInt(clean[1] + clean[1], 16);
+      const b = parseInt(clean[2] + clean[2], 16);
+      return Number.isNaN(r) ? `rgba(96,165,250,${a})` : `rgba(${r},${g},${b},${a})`;
+    }
+    if (clean.length >= 6) {
+      const r = parseInt(clean.slice(0, 2), 16);
+      const g = parseInt(clean.slice(2, 4), 16);
+      const b = parseInt(clean.slice(4, 6), 16);
+      return Number.isNaN(r) ? `rgba(96,165,250,${a})` : `rgba(${r},${g},${b},${a})`;
+    }
+    return `rgba(96,165,250,${a})`;
+  }
+
+  function sampleCanvasAnim(phase, stops) {
+    const p = ((phase % 1) + 1) % 1;
+    for (let i = 0; i < stops.length - 1; i += 1) {
+      const a = stops[i];
+      const b = stops[i + 1];
+      if (p >= a[0] && p <= b[0]) {
+        const u = Math.max(0, Math.min(1, (p - a[0]) / Math.max(0.0001, b[0] - a[0])));
+        const eased = u < 0.5 ? 2 * u * u : 1 - Math.pow(-2 * u + 2, 2) / 2;
+        return a[1] + (b[1] - a[1]) * eased;
+      }
+    }
+    return stops[stops.length - 1][1];
+  }
+
+  function windowPhaseOffset(winId) {
+    let h = 0;
+    const s = String(winId || '');
+    for (let i = 0; i < s.length; i += 1) h = (h * 31 + s.charCodeAt(i)) | 0;
+    return Math.abs(h) % 3200;
+  }
+
   function paintCanvasFrame(ctx, W, H) {
-    if (stageBg === 'pure-black') {
+    const customImg = stageBg === 'custom' && stageCustomBg ? getCachedImg(stageCustomBg) : null;
+    if (stageBg === 'custom' && customImg) {
+      const ir = customImg.naturalWidth / Math.max(1, customImg.naturalHeight);
+      const cr = W / Math.max(1, H);
+      let dw = W; let dh = H; let dx = 0; let dy = 0;
+      if (ir > cr) { dw = H * ir; dx = (W - dw) / 2; }
+      else { dh = W / ir; dy = (H - dh) / 2; }
+      ctx.drawImage(customImg, dx, dy, dw, dh);
+      const scrim = ctx.createLinearGradient(0, 0, 0, H);
+      scrim.addColorStop(0, 'rgba(5,7,13,0.42)');
+      scrim.addColorStop(1, 'rgba(5,7,13,0.65)');
+      ctx.fillStyle = scrim;
+      ctx.fillRect(0, 0, W, H);
+    } else if (stageBg === 'pure-black') {
       ctx.fillStyle = '#000000';
+      ctx.fillRect(0, 0, W, H);
+    } else if (stageBg === 'neon-void') {
+      ctx.fillStyle = '#05070d';
+      ctx.fillRect(0, 0, W, H);
+      const glow = ctx.createRadialGradient(W * 0.5, 0, 20, W * 0.5, 0, W * 0.6);
+      glow.addColorStop(0, 'rgba(56,189,248,0.22)');
+      glow.addColorStop(1, 'transparent');
+      ctx.fillStyle = glow;
       ctx.fillRect(0, 0, W, H);
     } else {
       const grad = ctx.createLinearGradient(0, 0, 0, H);
@@ -867,6 +1048,8 @@
       ctx.fillStyle = grad;
       ctx.fillRect(0, 0, W, H);
     }
+
+    const nowMs = performance.now();
     const captionH = captionsEnabled && liveCaption ? 46 : 0;
     const stageH = H - captionH;
     const vp = getStageViewport();
@@ -874,44 +1057,153 @@
     const sy = stageH / Math.max(1, vp.height || 640);
     const spotId = resolveSpotlightWindowId();
 
-    getStageWindows().forEach((win) => {
+    const ordered = getStageWindows().slice().sort((a, b) => {
+      const ra = spotId === a.windowId ? 2 : spotId ? 0 : 1;
+      const rb = spotId === b.windowId ? 2 : spotId ? 0 : 1;
+      return ra - rb;
+    });
+
+    ordered.forEach((win) => {
       const char = findChar(win.characterId);
       if (!char) return;
-      const accent = (char.appearance && char.appearance.habitat && char.appearance.habitat.accentHex) || '#60a5fa';
+      const app = char.appearance || {};
+      const habitat = app.habitat || {};
+      const accent = habitat.accentHex || app.accentColor || '#60a5fa';
+      const idle = app.idleAnimation || 'breathing';
       const tx = win.x * sx;
       const ty = win.y * sy;
       const tw = Math.max(80, win.w * sx);
       const th = Math.max(70, win.h * sy);
       const isSpot = spotId && spotId === win.windowId;
       const isDim = spotId && spotId !== win.windowId;
+      const isSpeaking = !win.muted && speakingState.has(win.windowId);
 
       ctx.save();
       ctx.globalAlpha = isDim ? 0.44 : 1;
       drawRoundedRect(ctx, tx, ty, tw, th, 14);
+      ctx.save();
+      ctx.clip();
       ctx.fillStyle = '#0f172a';
-      ctx.fill();
-      ctx.lineWidth = isSpot || speakingState.has(win.windowId) ? 3 : 1.5;
+      ctx.fillRect(tx, ty, tw, th);
+      const habGrad = ctx.createRadialGradient(
+        tx + tw * 0.5, ty + th * 0.25, 6,
+        tx + tw * 0.5, ty + th * 0.25, Math.max(tw, th) * 0.72,
+      );
+      habGrad.addColorStop(0, hexToRgbaCanvas(accent, 0.26));
+      habGrad.addColorStop(0.6, hexToRgbaCanvas(accent, 0.06));
+      habGrad.addColorStop(1, 'rgba(9,12,18,0.45)');
+      ctx.fillStyle = habGrad;
+      ctx.fillRect(tx, ty, tw, th);
+      ctx.restore();
+
+      drawRoundedRect(ctx, tx, ty, tw, th, 14);
+      ctx.lineWidth = isSpot || isSpeaking ? 3 : 1.5;
       ctx.strokeStyle = accent;
       ctx.stroke();
 
+      if (habitat.label) {
+        ctx.fillStyle = 'rgba(203,213,225,0.78)';
+        ctx.font = '10px ui-monospace, monospace';
+        ctx.fillText(String(habitat.label).slice(0, 26), tx + 14, ty + 18);
+      }
+
+      const t = nowMs + windowPhaseOffset(win.windowId);
+      const isTilt = idle === 'head-tilt';
+      const bodyPhase = isTilt ? (t % 5600) / 5600 : (t % 4200) / 4200;
+      const bScale = isTilt ? 1 : sampleCanvasAnim(bodyPhase, [[0, 1], [0.5, 1.022], [1, 1]]);
+      const bY = isTilt
+        ? sampleCanvasAnim(bodyPhase, [[0, 0], [0.35, -1], [0.7, -2], [1, 0]])
+        : sampleCanvasAnim(bodyPhase, [[0, 0], [0.5, -2], [1, 0]]);
+      const bRot = isTilt ? sampleCanvasAnim(bodyPhase, [[0, 0], [0.35, -1.6], [0.7, 1.4], [1, 0]]) : 0;
       const ring = Math.min(tw * 0.44, th * 0.46, 165);
-      const cx = tx + tw / 2;
-      const cy = ty + th * 0.44;
-      const img = getCachedImg(char.appearance.avatarUrl);
+
+      ctx.save();
+      ctx.translate(tx + tw / 2, ty + th * 0.45 + bY);
+      ctx.rotate((bRot * Math.PI) / 180);
+      ctx.scale(bScale, bScale);
+
+      if (app.tailStyle && app.tailStyle !== 'none') {
+        const tailPhase = (t % 4400) / 4400;
+        const tailRot = idle === 'tail-flick' ? sampleCanvasAnim(tailPhase, [[0, 0], [0.6, 0], [0.68, 12], [0.78, -9], [0.88, 4], [1, 0]]) : 0;
+        const tailX = idle === 'tail-flick' ? sampleCanvasAnim(tailPhase, [[0, 0], [0.6, 0], [0.68, 2], [0.78, -2], [0.88, 0], [1, 0]]) : 0;
+        ctx.save();
+        ctx.translate(ring * 0.42 + tailX, ring * 0.14);
+        ctx.rotate((tailRot * Math.PI) / 180);
+        if (app.tailStyle === 'cable') {
+          ctx.beginPath();
+          ctx.moveTo(0, 6);
+          ctx.bezierCurveTo(16, -10, 30, 18, 46, -2);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 2.5;
+          ctx.lineCap = 'round';
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.moveTo(0, 4);
+          ctx.quadraticCurveTo(22, -10, 46, 2);
+          ctx.quadraticCurveTo(28, 10, 0, 4);
+          ctx.fillStyle = hexToRgbaCanvas(accent, 0.52);
+          ctx.fill();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      if (app.earStyle && app.earStyle !== 'none') {
+        const earPhase = (t % 3800) / 3800;
+        const earRot = idle === 'ear-twitch' ? sampleCanvasAnim(earPhase, [[0, 0], [0.72, 0], [0.78, -8], [0.84, 5], [0.9, -2], [1, 0]]) : 0;
+        ctx.save();
+        ctx.translate(0, -ring / 2 + 2);
+        ctx.rotate((earRot * Math.PI) / 180);
+        if (app.earStyle === 'antenna') {
+          ctx.fillStyle = accent;
+          ctx.fillRect(-18, -16, 2.5, 16);
+          ctx.fillRect(15.5, -20, 2.5, 20);
+        } else {
+          ctx.fillStyle = hexToRgbaCanvas(accent, 0.24);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.5;
+          drawRoundedRect(ctx, -22, -14, 12, 14, 6);
+          ctx.fill();
+          ctx.stroke();
+          drawRoundedRect(ctx, 10, -14, 12, 14, 6);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      const img = getCachedImg(app.avatarUrl);
       ctx.save();
       ctx.beginPath();
-      ctx.arc(cx, cy, ring / 2, 0, Math.PI * 2);
+      ctx.arc(0, 0, ring / 2, 0, Math.PI * 2);
       ctx.closePath();
       ctx.clip();
       ctx.fillStyle = '#0f172a';
       ctx.fill();
-      if (img) ctx.drawImage(img, cx - ring / 2, cy - ring / 2, ring, ring);
+      if (img) ctx.drawImage(img, -ring / 2, -ring / 2, ring, ring);
       ctx.restore();
       ctx.beginPath();
-      ctx.arc(cx, cy, ring / 2, 0, Math.PI * 2);
+      ctx.arc(0, 0, ring / 2, 0, Math.PI * 2);
       ctx.lineWidth = 2.5;
       ctx.strokeStyle = accent;
       ctx.stroke();
+
+      const pillW = Math.max(36, Math.min(58, ring * 0.42));
+      drawRoundedRect(ctx, -pillW / 2, ring / 2 - 10, pillW, 20, 10);
+      ctx.fillStyle = 'rgba(2,6,23,0.9)';
+      ctx.fill();
+      ctx.strokeStyle = 'rgba(148,163,184,0.45)';
+      ctx.lineWidth = 1;
+      ctx.stroke();
+      ctx.beginPath();
+      const open = isSpeaking ? 0.35 + 0.45 * Math.abs(Math.sin(nowMs / 110)) : 0.1;
+      ctx.ellipse(0, ring / 2, pillW * 0.22, Math.max(1.5, 6.5 * open), 0, 0, Math.PI * 2);
+      ctx.fillStyle = isSpeaking ? accent : '#64748b';
+      ctx.fill();
+      ctx.restore();
 
       ctx.fillStyle = '#ffffff';
       ctx.font = '600 16px system-ui, sans-serif';
@@ -1138,6 +1430,28 @@
     const clearBtn = document.getElementById('scene-clear-all-btn');
     const list = document.getElementById('scene-list');
 
+    const scopeStageBtn = document.getElementById('scenes-scope-stage');
+    const scopePrivateBtn = document.getElementById('scenes-scope-private');
+    const filtered = scenes.filter(
+      (s) => scenesRoomFilter === 'all' || (s.roomId === 'private' ? 'private' : 'stage') === scenesRoomFilter,
+    );
+
+    if (scopeStageBtn) {
+      scopeStageBtn.classList.toggle('active', scenesRoomScope === 'stage');
+      scopeStageBtn.setAttribute('aria-pressed', String(scenesRoomScope === 'stage'));
+      scopeStageBtn.disabled = isRecordingScene;
+    }
+    if (scopePrivateBtn) {
+      scopePrivateBtn.classList.toggle('active', scenesRoomScope === 'private');
+      scopePrivateBtn.setAttribute('aria-pressed', String(scenesRoomScope === 'private'));
+      scopePrivateBtn.disabled = isRecordingScene;
+    }
+    document.querySelectorAll('[data-scene-filter]').forEach((btn) => {
+      const f = btn.getAttribute('data-scene-filter');
+      btn.classList.toggle('active', f === scenesRoomFilter);
+      btn.setAttribute('aria-pressed', String(f === scenesRoomFilter));
+    });
+
     if (tabBtn) tabBtn.textContent = scenes.length ? `Scenes (${scenes.length})` : 'Scenes';
     if (recBtn) recBtn.hidden = isRecordingScene;
     if (stopBtn) stopBtn.hidden = !isRecordingScene;
@@ -1150,20 +1464,21 @@
       fb.hidden = !sceneFeedbackText;
       fb.textContent = sceneFeedbackText;
     }
-    if (countLabel) countLabel.textContent = `Saved Scenes (${scenes.length})`;
+    if (countLabel) countLabel.textContent = `Scenes (${filtered.length})`;
     if (clearBtn) clearBtn.hidden = scenes.length === 0;
     if (!list) return;
-    if (!scenes.length) {
-      list.innerHTML = '<div class="muted small" style="text-align:center;padding:14px;border:1px dashed var(--border);border-radius:8px;margin:0">No recorded scenes yet. Click Record Scene to capture a live stage take.</div>';
+    if (!filtered.length) {
+      list.innerHTML = `<div class="muted small" style="text-align:center;padding:14px;border:1px dashed var(--border);border-radius:8px;margin:0">No recorded ${scenesRoomFilter === 'all' ? '' : `${scenesRoomFilter} `}scenes yet. Click Record Scene to capture a live take.</div>`;
       return;
     }
-    list.innerHTML = scenes
-      .map(
-        (sc) => `
-        <div class="scene-card" data-scene-card="${escapeHtml(sc.id)}">
+    list.innerHTML = filtered
+      .map((sc) => {
+        const sRoom = sc.roomId === 'private' ? 'private' : 'stage';
+        return `
+        <div class="scene-card" data-scene-card="${escapeHtml(sc.id)}" data-room="${sRoom}">
           <div class="memory-card-head">
             <div style="min-width:0;flex:1">
-              <div class="memory-card-title" style="cursor:default;overflow:hidden;text-overflow:ellipsis;white-space:nowrap">${escapeHtml(sc.title)}</div>
+              <div class="memory-card-title" style="cursor:default;overflow:hidden;text-overflow:ellipsis;white-space:nowrap"><span class="room-badge ${sRoom === 'private' ? 'private' : ''}">${sRoom}</span>${escapeHtml(sc.title)}</div>
               <div class="memory-card-meta mono">${formatSceneTime(sc.durationMs)} · ${(sc.events || []).length} events · ${escapeHtml(sc.initialBlocking || 'gallery')}</div>
             </div>
             <div class="row" style="gap:4px;flex-shrink:0">
@@ -1173,8 +1488,8 @@
             </div>
           </div>
         </div>
-      `,
-      )
+      `;
+      })
       .join('');
 
     list.querySelectorAll('[data-sc-play]').forEach((btn) => {
@@ -1617,8 +1932,9 @@
   }
 
   function startAgentSpeech(win, char, text, onDone, isReplay) {
-    const isPrivate = getRoomId(win) === 'private';
-    if (win.muted || (isPrivate && privateBusMuted)) {
+    const roomId = getRoomId(win);
+    const isPrivate = roomId === 'private';
+    if (win.muted || (isPrivate ? privateBusMuted : stageBusMuted)) {
       if (onDone) onDone();
       return;
     }
@@ -1654,10 +1970,11 @@
       }
       if (onDone) onDone();
     }, durationMs);
-    speakingState.set(win.windowId, { startedAt, durationMs, timerId, text: line });
+    speakingState.set(win.windowId, { startedAt, durationMs, timerId, text: line, roomId });
 
     // Best-effort browser TTS (do not cancel other simultaneous agents)
     if ('speechSynthesis' in window) {
+      lastSpeechRoom = roomId;
       const u = new SpeechSynthesisUtterance(line);
       u.pitch = (char.voice && char.voice.pitch) || 1;
       u.rate = (char.voice && char.voice.speed) || 1;
@@ -2230,7 +2547,7 @@
 
     stageBusy = true;
     updateTray();
-    const memCtx = buildMemoryContextBlockStandalone(char.id);
+    const memCtx = buildMemoryContextBlockStandalone(char.id, room);
     const res = await window.FriendBotMCP.runInference({
       character: char,
       prompt: promptText,
@@ -2688,43 +3005,88 @@
       });
     });
 
-    const saveCurrentSessionMemory = (customTitle, clearAfter) => {
-      const digest = buildSessionDigestStandalone(customTitle);
+    const saveCurrentSessionMemory = (customTitle, clearAfter, roomId) => {
+      const scopedRoom = roomId === 'private' ? 'private' : 'stage';
+      const digest = buildSessionDigestStandalone(customTitle, scopedRoom);
       memories = [digest, ...memories].slice(0, 30);
       if (clearAfter) {
-        activeBroadcast = '';
-        windows.forEach((w) => {
-          const c = findChar(w.characterId);
-          w.messages = [
-            {
-              role: 'system',
-              sender: 'Stage',
-              text: `${c ? c.appearance.idleMood : 'Ready.'} Prior session saved to memory.`,
-              time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
-            },
-          ];
-        });
+        if (scopedRoom === 'private') {
+          privateBroadcast = '';
+          privateEvents = [];
+        } else {
+          activeBroadcast = '';
+        }
+        windows
+          .filter((w) => getRoomId(w) === scopedRoom)
+          .forEach((w) => {
+            const c = findChar(w.characterId);
+            w.messages = [
+              {
+                role: 'system',
+                sender: scopedRoom === 'private' ? 'Private Crew' : 'Stage',
+                text: `${c ? c.appearance.idleMood : 'Ready.'} Prior session saved to memory.`,
+                time: new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }),
+              },
+            ];
+          });
         persist();
         renderBroadcast();
+        renderPrivateCrew();
         renderWindows();
       }
       saveMemories();
       expandedMemoryId = digest.id;
-      memoryFeedbackText = `Saved "${digest.title}"`;
+      memoryFeedbackText = `Saved ${scopedRoom === 'private' ? 'Private' : 'Stage'} digest "${digest.title}"`;
       renderMemoryPanel();
       return digest;
     };
 
     document.getElementById('stage-save-session-btn')?.addEventListener('click', () => {
-      saveCurrentSessionMemory('', false);
+      saveCurrentSessionMemory('', false, 'stage');
       openMenuTab('memory');
+    });
+
+    document.getElementById('memory-scope-stage')?.addEventListener('click', () => {
+      memoryRoomScope = 'stage';
+      renderMemoryPanel();
+    });
+    document.getElementById('memory-scope-private')?.addEventListener('click', () => {
+      memoryRoomScope = 'private';
+      renderMemoryPanel();
+    });
+    document.querySelectorAll('[data-mem-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const f = btn.getAttribute('data-mem-filter');
+        if (f === 'all' || f === 'stage' || f === 'private') {
+          memoryRoomFilter = f;
+          renderMemoryPanel();
+        }
+      });
+    });
+
+    document.getElementById('scenes-scope-stage')?.addEventListener('click', () => {
+      scenesRoomScope = 'stage';
+      renderScenesPanel();
+    });
+    document.getElementById('scenes-scope-private')?.addEventListener('click', () => {
+      scenesRoomScope = 'private';
+      renderScenesPanel();
+    });
+    document.querySelectorAll('[data-scene-filter]').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        const f = btn.getAttribute('data-scene-filter');
+        if (f === 'all' || f === 'stage' || f === 'private') {
+          scenesRoomFilter = f;
+          renderScenesPanel();
+        }
+      });
     });
 
     document.getElementById('memory-save-btn')?.addEventListener('click', () => {
       const titleInput = document.getElementById('memory-title-input');
       const clearCheck = document.getElementById('memory-clear-toggle');
       const title = titleInput ? titleInput.value.trim() : '';
-      saveCurrentSessionMemory(title, Boolean(clearCheck && clearCheck.checked));
+      saveCurrentSessionMemory(title, Boolean(clearCheck && clearCheck.checked), memoryRoomScope);
       if (titleInput) titleInput.value = '';
     });
 
@@ -3067,22 +3429,6 @@
       renderBlockingPopover();
     });
 
-    const toggleStageBroadcast = (force) => {
-      stageBroadcastOpen = typeof force === 'boolean' ? force : !stageBroadcastOpen;
-      const bar = document.getElementById('stage-broadcast-bar');
-      const btn = document.getElementById('stage-broadcast-btn');
-      if (bar) bar.hidden = !stageBroadcastOpen;
-      if (btn) {
-        btn.classList.toggle('active', stageBroadcastOpen);
-        btn.setAttribute('aria-pressed', String(stageBroadcastOpen));
-      }
-      if (stageBroadcastOpen) {
-        syncStageBroadcastTargets();
-        document.getElementById('stage-broadcast-text')?.focus();
-      }
-      requestAnimationFrame(fitStageTilesToLayer);
-    };
-
     document.getElementById('stage-broadcast-btn')?.addEventListener('click', () => toggleStageBroadcast());
     document.getElementById('stage-broadcast-close')?.addEventListener('click', () => toggleStageBroadcast(false));
 
@@ -3095,35 +3441,7 @@
       input.value = '';
       if (notice) notice.hidden = true;
       const target = targetSel ? targetSel.value : 'all';
-      if (mode === 'broadcast') {
-        activeBroadcast = text;
-        renderBroadcast();
-        persist();
-      }
-      toggleStageBroadcast(false);
-      liveCaption = {
-        speakerName: mode === 'broadcast' ? 'Director Cue' : 'You',
-        accentHex: theme.accent,
-        text,
-        isInterim: false,
-      };
-      recordSceneEvent({ type: 'broadcast', text });
-      renderCaptions();
-
-      const targets = windows.filter((w) => target === 'all' || w.windowId === target);
-      const replies = [];
-      for (const win of targets) {
-        const char = findChar(win.characterId);
-        if (!char) continue;
-        await sendMessageToWindow(win, text, mode === 'broadcast');
-        const last = [...win.messages].reverse().find((m) => m.role === 'agent');
-        if (last) {
-          replies.push({ windowId: win.windowId, role: char.role, text: last.text });
-        }
-      }
-      if (viewMode === 'stage' && replies.length > 0) {
-        triggerBatchStageSpeech(replies);
-      }
+      await broadcastToMainStageImmediate(text, mode, target);
     };
 
     document.getElementById('stage-broadcast-form')?.addEventListener('submit', (e) => {
@@ -3239,16 +3557,50 @@
       });
     });
 
+    const muteRoomAudioImmediately = (roomId) => {
+      if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setRoomMuted(roomId, true);
+      windows
+        .filter((w) => getRoomId(w) === roomId)
+        .forEach((w) => {
+          if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.stopChannel(w.windowId);
+          const st = speakingState.get(w.windowId);
+          if (st && st.timerId) clearTimeout(st.timerId);
+          speakingState.delete(w.windowId);
+        });
+      if ('speechSynthesis' in window && (lastSpeechRoom === roomId || speakingState.size === 0)) {
+        window.speechSynthesis.cancel();
+        if (lastSpeechRoom === roomId) lastSpeechRoom = null;
+      }
+    };
+
     document.getElementById('stage-bus-mute-btn')?.addEventListener('click', () => {
       stageBusMuted = !stageBusMuted;
-      if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setRoomMuted('stage', stageBusMuted);
+      if (stageBusMuted) muteRoomAudioImmediately('stage');
+      else if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setRoomMuted('stage', false);
       renderRoomLayout();
+      renderStageTiles();
+      renderCaptions();
     });
 
     document.getElementById('private-bus-mute-btn')?.addEventListener('click', () => {
       privateBusMuted = !privateBusMuted;
-      if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setRoomMuted('private', privateBusMuted);
+      if (privateBusMuted) muteRoomAudioImmediately('private');
+      else if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setRoomMuted('private', false);
       renderPrivateCrew();
+    });
+
+    document.getElementById('private-density-btn')?.addEventListener('click', () => {
+      privateDensityMode =
+        privateDensityMode === 'standard' ? 'compact' : privateDensityMode === 'compact' ? 'auto' : 'standard';
+      renderPrivateCrew();
+    });
+
+    document.getElementById('private-quick-pitch-btn')?.addEventListener('click', (e) => {
+      const text = e.currentTarget.dataset.pitchText || '';
+      if (text) {
+        e.currentTarget.textContent = 'Pitched';
+        void broadcastToMainStageImmediate(text, 'broadcast', 'all');
+      }
     });
 
     document.getElementById('private-broadcast-clear')?.addEventListener('click', () => {

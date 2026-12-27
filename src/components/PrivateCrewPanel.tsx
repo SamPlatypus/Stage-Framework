@@ -3,6 +3,7 @@ import {
   ChevronDown,
   ChevronUp,
   MessageSquarePlus,
+  Radio,
   Send,
   Volume2,
   VolumeX,
@@ -27,6 +28,7 @@ interface PrivateCrewPanelProps {
   ) => Promise<void>;
   onSpeakWindow: (windowId: string, text: string) => void;
   onPromoteToStage: (windowId: string) => void;
+  onPitchToStage: (text: string, sourceName: string) => void;
   onToggleWindowMute: (windowId: string) => void;
   onRemoveWindow: (windowId: string) => void;
   onMountIntoPrivate: (characterId: string) => void;
@@ -44,6 +46,7 @@ export function PrivateCrewPanel({
   onDispatchPrivate,
   onSpeakWindow,
   onPromoteToStage,
+  onPitchToStage,
   onToggleWindowMute,
   onRemoveWindow,
   onMountIntoPrivate,
@@ -55,6 +58,8 @@ export function PrivateCrewPanel({
   );
   const [focusedPrivateId, setFocusedPrivateId] = useState<string | null>(null);
   const [transcriptOpen, setTranscriptOpen] = useState(false);
+  const [densityMode, setDensityMode] = useState<'auto' | 'compact' | 'standard'>('auto');
+  const [lastPitchedId, setLastPitchedId] = useState<string | null>(null);
   const logEndRef = useRef<HTMLDivElement | null>(null);
   const stageAreaRef = useRef<HTMLDivElement | null>(null);
   const [stageAreaWidth, setStageAreaWidth] = useState(420);
@@ -106,6 +111,22 @@ export function PrivateCrewPanel({
         ? 3
         : 2;
 
+  const isCompact =
+    densityMode === 'compact' ||
+    (densityMode === 'auto' && windows.length >= 2 && stageAreaWidth < 500);
+
+  const handlePitch = (id: string, text: string, sourceName: string) => {
+    const clean = text.trim();
+    if (!clean) return;
+    setLastPitchedId(id);
+    onPitchToStage(clean, sourceName);
+    window.setTimeout(() => {
+      setLastPitchedId((prev) => (prev === id ? null : prev));
+    }, 1800);
+  };
+
+  const latestAgentEvent = [...roomEvents].reverse().find((ev) => ev.kind === 'agent_output') ?? null;
+
   return (
     <aside
       data-testid="private-crew-panel"
@@ -124,21 +145,40 @@ export function PrivateCrewPanel({
             Isolated live avatars · {windows.length} bot{windows.length === 1 ? '' : 's'}
           </p>
         </div>
-        <button
-          type="button"
-          data-testid="private-bus-mute-btn"
-          aria-pressed={privateBusMuted}
-          onClick={onToggleBusMute}
-          title={privateBusMuted ? 'Unmute Private Crew audio bus' : 'Mute Private Crew audio bus'}
-          className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[10px] font-medium transition-colors ${
-            privateBusMuted
-              ? 'border-amber-500/50 bg-amber-500/20 text-amber-200'
-              : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
-          }`}
-        >
-          {privateBusMuted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
-          {privateBusMuted ? 'Muted' : 'Bus On'}
-        </button>
+        <div className="flex shrink-0 items-center gap-1.5">
+          {windows.length >= 2 && (
+            <button
+              type="button"
+              data-testid="private-density-btn"
+              onClick={() =>
+                setDensityMode((m) => (m === 'standard' ? 'compact' : m === 'compact' ? 'auto' : 'standard'))
+              }
+              title={`Avatar sizing: ${densityMode} (click to cycle)`}
+              className={`inline-flex h-6 shrink-0 items-center rounded-md border px-1.5 text-[10px] font-medium transition-colors ${
+                isCompact
+                  ? 'border-amber-500/45 bg-amber-500/15 text-amber-200'
+                  : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+              }`}
+            >
+              {isCompact ? 'Fit' : 'Std'}
+            </button>
+          )}
+          <button
+            type="button"
+            data-testid="private-bus-mute-btn"
+            aria-pressed={privateBusMuted}
+            onClick={onToggleBusMute}
+            title={privateBusMuted ? 'Unmute Private Crew audio bus' : 'Mute Private Crew audio bus'}
+            className={`inline-flex h-6 shrink-0 items-center gap-1 rounded-md border px-2 text-[10px] font-medium transition-colors ${
+              privateBusMuted
+                ? 'border-amber-500/50 bg-amber-500/20 text-amber-200'
+                : 'border-slate-700 bg-slate-900 text-slate-300 hover:text-white'
+            }`}
+          >
+            {privateBusMuted ? <VolumeX className="h-3 w-3" /> : <Volume2 className="h-3 w-3" />}
+            {privateBusMuted ? 'Muted' : 'Bus On'}
+          </button>
+        </div>
       </div>
 
       {/* Add RigForge Bot Toolbar */}
@@ -201,10 +241,15 @@ export function PrivateCrewPanel({
           </div>
         ) : (
           <div
-            className="grid gap-2.5"
+            data-compact-grid={isCompact ? 'true' : 'false'}
+            className={isCompact ? 'grid gap-2' : 'grid gap-2.5'}
             style={{
               gridTemplateColumns: `repeat(${cols}, minmax(0, 1fr))`,
-              gridAutoRows: cols === 1 && windows.length === 1 ? 'minmax(270px, 1fr)' : 'minmax(248px, 1fr)',
+              gridAutoRows: isCompact
+                ? 'minmax(160px, 1fr)'
+                : cols === 1 && windows.length === 1
+                  ? 'minmax(270px, 1fr)'
+                  : 'minmax(248px, 1fr)',
             }}
           >
             {windows.map((w, idx) => {
@@ -220,9 +265,10 @@ export function PrivateCrewPanel({
                   runtime={w}
                   character={c}
                   layout="grid"
+                  compact={isCompact}
                   testIdPrefix="private-tile"
                   latestSpeechText={latestSpeech?.text || c.appearance.idleMood}
-                  bounds={{ x: 0, y: 0, w: tileWidth, h: 240, z: 10 + idx }}
+                  bounds={{ x: 0, y: 0, w: tileWidth, h: isCompact ? 168 : 240, z: 10 + idx }}
                   spatialEnabled={false}
                   isFocused={focusedPrivateId === w.windowId}
                   onFocus={() => setFocusedPrivateId(w.windowId)}
@@ -243,29 +289,43 @@ export function PrivateCrewPanel({
 
       {/* Collapsible Isolated Transcript Drawer */}
       <div className="shrink-0 border-t border-slate-800/90 bg-slate-950/75">
-        <button
-          type="button"
-          data-testid="private-transcript-toggle"
-          aria-expanded={transcriptOpen}
-          onClick={() => setTranscriptOpen((prev) => !prev)}
-          className="flex w-full items-center justify-between gap-2 px-3 py-1.5 text-left text-[10.5px] transition-colors hover:bg-slate-900/70"
-        >
-          <span className="min-w-0 flex-1 truncate">
-            <strong className="mr-1.5 font-semibold text-amber-300">
-              Chat ({roomEvents.length})
-            </strong>
-            <span className="text-slate-400">
-              {latestEvent
-                ? `${latestEvent.sourceName}: ${latestEvent.text}`
-                : 'Private scratchpad — isolated from Main Stage & WebM'}
+        <div className="flex items-center gap-1 pr-2">
+          <button
+            type="button"
+            data-testid="private-transcript-toggle"
+            aria-expanded={transcriptOpen}
+            onClick={() => setTranscriptOpen((prev) => !prev)}
+            className="flex min-w-0 flex-1 items-center justify-between gap-2 px-3 py-1.5 text-left text-[10.5px] transition-colors hover:bg-slate-900/70"
+          >
+            <span className="min-w-0 flex-1 truncate">
+              <strong className="mr-1.5 font-semibold text-amber-300">
+                Chat ({roomEvents.length})
+              </strong>
+              <span className="text-slate-400">
+                {latestEvent
+                  ? `${latestEvent.sourceName}: ${latestEvent.text}`
+                  : 'Private scratchpad — isolated from Main Stage & WebM'}
+              </span>
             </span>
-          </span>
-          {transcriptOpen ? (
-            <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
-          ) : (
-            <ChevronUp className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            {transcriptOpen ? (
+              <ChevronDown className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            ) : (
+              <ChevronUp className="h-3.5 w-3.5 shrink-0 text-slate-400" />
+            )}
+          </button>
+          {latestAgentEvent && !transcriptOpen && (
+            <button
+              type="button"
+              data-testid="private-quick-pitch-btn"
+              onClick={() => handlePitch(latestAgentEvent.id, latestAgentEvent.text, latestAgentEvent.sourceName)}
+              title="Immediately broadcast latest Private reply to Main Stage"
+              className="inline-flex h-5 shrink-0 items-center gap-1 rounded border border-blue-500/45 bg-blue-500/15 px-1.5 text-[9.5px] font-semibold text-blue-200 hover:bg-blue-500/30"
+            >
+              <Radio className="h-2.5 w-2.5" />
+              {lastPitchedId === latestAgentEvent.id ? 'Pitched' : 'Pitch'}
+            </button>
           )}
-        </button>
+        </div>
 
         {transcriptOpen && (
           <div className="max-h-36 space-y-1.5 overflow-y-auto border-t border-slate-800/70 px-2.5 py-2 text-[11px]">
@@ -285,8 +345,22 @@ export function PrivateCrewPanel({
                   }`}
                 >
                   <div className="mb-0.5 flex items-center justify-between gap-2 text-[9.5px] text-slate-400">
-                    <span className="font-semibold text-amber-200/90">{ev.sourceName}</span>
-                    <span className="font-mono">{ev.timestamp.slice(11, 16)}</span>
+                    <span className="truncate font-semibold text-amber-200/90">{ev.sourceName}</span>
+                    <div className="flex shrink-0 items-center gap-1.5">
+                      {ev.kind === 'agent_output' && (
+                        <button
+                          type="button"
+                          data-testid="private-pitch-btn"
+                          onClick={() => handlePitch(ev.id, ev.text, ev.sourceName)}
+                          title="Immediately broadcast this reply to Main Stage"
+                          className="inline-flex items-center gap-1 rounded border border-blue-500/45 bg-blue-500/15 px-1.5 py-0.5 text-[9.5px] font-semibold text-blue-200 transition-colors hover:bg-blue-500/30"
+                        >
+                          <Radio className="h-2.5 w-2.5" />
+                          {lastPitchedId === ev.id ? 'Pitched' : 'Pitch to Stage'}
+                        </button>
+                      )}
+                      <span className="font-mono">{ev.timestamp.slice(11, 16)}</span>
+                    </div>
                   </div>
                   <p className="leading-snug text-slate-200">{ev.text}</p>
                 </div>

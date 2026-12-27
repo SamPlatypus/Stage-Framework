@@ -1,3 +1,9 @@
+import {
+  computeIdleRigTransform,
+  getWindowPhaseOffsetMs,
+  hexToRgba,
+} from './stageIdleAnim';
+
 export type WebmCaptureMode = 'canvas' | 'tab';
 
 export interface CanvasStageTileSnapshot {
@@ -14,10 +20,15 @@ export interface CanvasStageTileSnapshot {
   speaking: boolean;
   camera: 'normal' | 'spotlight' | 'dimmed';
   mouthOpen: number; // 0..1
+  idleAnimation?: string;
+  earStyle?: string;
+  tailStyle?: string;
+  habitatLabel?: string;
 }
 
 export interface CanvasStageFrame {
   stageBg: string;
+  stageCustomBg?: string;
   viewportW: number;
   viewportH: number;
   tiles: CanvasStageTileSnapshot[];
@@ -64,7 +75,36 @@ function drawRoundedRect(
   ctx.closePath();
 }
 
-function paintBackground(ctx: CanvasRenderingContext2D, w: number, h: number, preset: string): void {
+function paintBackground(
+  ctx: CanvasRenderingContext2D,
+  w: number,
+  h: number,
+  preset: string,
+  customImg: HTMLImageElement | null,
+): void {
+  if (preset === 'custom' && customImg) {
+    // Cover-fit custom background image with subtle studio scrim
+    const ir = customImg.naturalWidth / Math.max(1, customImg.naturalHeight);
+    const cr = w / Math.max(1, h);
+    let dw = w;
+    let dh = h;
+    let dx = 0;
+    let dy = 0;
+    if (ir > cr) {
+      dw = h * ir;
+      dx = (w - dw) / 2;
+    } else {
+      dh = w / ir;
+      dy = (h - dh) / 2;
+    }
+    ctx.drawImage(customImg, dx, dy, dw, dh);
+    const scrim = ctx.createLinearGradient(0, 0, 0, h);
+    scrim.addColorStop(0, 'rgba(5, 7, 13, 0.42)');
+    scrim.addColorStop(1, 'rgba(5, 7, 13, 0.65)');
+    ctx.fillStyle = scrim;
+    ctx.fillRect(0, 0, w, h);
+    return;
+  }
   if (preset === 'pure-black') {
     ctx.fillStyle = '#000000';
     ctx.fillRect(0, 0, w, h);
@@ -239,10 +279,13 @@ function startCanvasCapture(
   let running = true;
   const renderLoop = () => {
     if (!running) return;
+    const nowMs = performance.now();
     const frame = getFrame();
     const captionH = frame.caption ? 48 : 0;
     const stageH = height - captionH;
-    paintBackground(ctx, width, height, frame.stageBg);
+    const customBgImg =
+      frame.stageBg === 'custom' && frame.stageCustomBg ? getImage(frame.stageCustomBg) : null;
+    paintBackground(ctx, width, height, frame.stageBg, customBgImg);
 
     const sx = width / Math.max(1, frame.viewportW);
     const sy = stageH / Math.max(1, frame.viewportH);
@@ -258,44 +301,136 @@ function startCanvasCapture(
       const ty = tile.y * sy;
       const tw = Math.max(80, tile.w * sx);
       const th = Math.max(70, tile.h * sy);
+      const accent = tile.accentHex || '#60a5fa';
 
       ctx.save();
       ctx.globalAlpha = tile.camera === 'dimmed' ? 0.44 : 1;
 
+      // Tile backdrop with radial habitat gradient
       drawRoundedRect(ctx, tx, ty, tw, th, 14);
+      ctx.save();
+      ctx.clip();
       ctx.fillStyle = tile.bgHex || '#0f172a';
-      ctx.fill();
+      ctx.fillRect(tx, ty, tw, th);
+      const habGrad = ctx.createRadialGradient(
+        tx + tw * 0.5,
+        ty + th * 0.25,
+        6,
+        tx + tw * 0.5,
+        ty + th * 0.25,
+        Math.max(tw, th) * 0.72,
+      );
+      habGrad.addColorStop(0, hexToRgba(accent, 0.26));
+      habGrad.addColorStop(0.6, hexToRgba(accent, 0.06));
+      habGrad.addColorStop(1, 'rgba(9, 12, 18, 0.45)');
+      ctx.fillStyle = habGrad;
+      ctx.fillRect(tx, ty, tw, th);
+      ctx.restore();
+
+      drawRoundedRect(ctx, tx, ty, tw, th, 14);
       ctx.lineWidth = tile.camera === 'spotlight' || tile.speaking ? 3 : 1.5;
-      ctx.strokeStyle = tile.accentHex || '#60a5fa';
+      ctx.strokeStyle = accent;
       ctx.stroke();
 
-      // Portrait circle
+      // Subtle habitat label in top-left matching live tile header
+      if (tile.habitatLabel) {
+        ctx.fillStyle = 'rgba(203, 213, 225, 0.78)';
+        ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+        ctx.fillText(tile.habitatLabel.slice(0, 26), tx + 14, ty + 18);
+      }
+
+      // Apply live idle rig transform synced with CSS keyframes
+      const rig = computeIdleRigTransform({
+        idleAnimation: tile.idleAnimation,
+        earStyle: tile.earStyle,
+        tailStyle: tile.tailStyle,
+        timeMs: nowMs,
+        phaseOffsetMs: getWindowPhaseOffsetMs(tile.windowId),
+      });
+
       const ringSize = Math.min(tw * 0.46, th * 0.48, 170);
       const cx = tx + tw / 2;
-      const cy = ty + th * 0.44;
+      const cy = ty + th * 0.45;
+
+      ctx.save();
+      ctx.translate(cx, cy + rig.bodyTranslateY);
+      ctx.rotate((rig.bodyRotateDeg * Math.PI) / 180);
+      ctx.scale(rig.bodyScale, rig.bodyScale);
+
+      // Optional tail/cable skeleton accessory
+      if (tile.tailStyle && tile.tailStyle !== 'none') {
+        ctx.save();
+        ctx.translate(ringSize * 0.42 + rig.tailTranslateX, ringSize * 0.14);
+        ctx.rotate((rig.tailRotateDeg * Math.PI) / 180);
+        if (tile.tailStyle === 'cable') {
+          ctx.beginPath();
+          ctx.moveTo(0, 6);
+          ctx.bezierCurveTo(16, -10, 30, 18, 46, -2);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 2.5;
+          ctx.lineCap = 'round';
+          ctx.stroke();
+        } else {
+          ctx.beginPath();
+          ctx.moveTo(0, 4);
+          ctx.quadraticCurveTo(22, -10, 46, 2);
+          ctx.quadraticCurveTo(28, 10, 0, 4);
+          ctx.fillStyle = hexToRgba(accent, 0.52);
+          ctx.fill();
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.5;
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Optional antenna / bot-fin ears (centered above ring, pivoting from bottom center)
+      if (tile.earStyle && tile.earStyle !== 'none') {
+        ctx.save();
+        ctx.translate(0, -ringSize / 2 + 2);
+        ctx.rotate((rig.earRotateDeg * Math.PI) / 180);
+        if (tile.earStyle === 'antenna') {
+          ctx.fillStyle = accent;
+          ctx.fillRect(-18, -16, 2.5, 16);
+          ctx.fillRect(15.5, -20, 2.5, 20);
+        } else {
+          ctx.fillStyle = hexToRgba(accent, 0.24);
+          ctx.strokeStyle = accent;
+          ctx.lineWidth = 1.5;
+          drawRoundedRect(ctx, -22, -14, 12, 14, 6);
+          ctx.fill();
+          ctx.stroke();
+          drawRoundedRect(ctx, 10, -14, 12, 14, 6);
+          ctx.fill();
+          ctx.stroke();
+        }
+        ctx.restore();
+      }
+
+      // Portrait circle
       const img = getImage(tile.avatarUrl);
       ctx.save();
       ctx.beginPath();
-      ctx.arc(cx, cy, ringSize / 2, 0, Math.PI * 2);
+      ctx.arc(0, 0, ringSize / 2, 0, Math.PI * 2);
       ctx.closePath();
       ctx.clip();
       ctx.fillStyle = '#0f172a';
       ctx.fill();
       if (img) {
-        ctx.drawImage(img, cx - ringSize / 2, cy - ringSize / 2, ringSize, ringSize);
+        ctx.drawImage(img, -ringSize / 2, -ringSize / 2, ringSize, ringSize);
       }
       ctx.restore();
 
       ctx.beginPath();
-      ctx.arc(cx, cy, ringSize / 2, 0, Math.PI * 2);
+      ctx.arc(0, 0, ringSize / 2, 0, Math.PI * 2);
       ctx.lineWidth = 2.5;
-      ctx.strokeStyle = tile.accentHex || '#60a5fa';
+      ctx.strokeStyle = accent;
       ctx.stroke();
 
       // Viseme mouth pill
       const pillW = Math.max(36, Math.min(58, ringSize * 0.42));
       const pillH = 20;
-      drawRoundedRect(ctx, cx - pillW / 2, cy + ringSize / 2 - 10, pillW, pillH, 10);
+      drawRoundedRect(ctx, -pillW / 2, ringSize / 2 - 10, pillW, pillH, 10);
       ctx.fillStyle = 'rgba(2, 6, 23, 0.9)';
       ctx.fill();
       ctx.strokeStyle = 'rgba(148, 163, 184, 0.45)';
@@ -303,16 +438,18 @@ function startCanvasCapture(
       ctx.stroke();
       ctx.beginPath();
       ctx.ellipse(
-        cx,
-        cy + ringSize / 2,
+        0,
+        ringSize / 2,
         pillW * 0.22,
         Math.max(1.5, 6.5 * Math.min(1, Math.max(0.08, tile.mouthOpen))),
         0,
         0,
         Math.PI * 2,
       );
-      ctx.fillStyle = tile.speaking ? tile.accentHex : '#64748b';
+      ctx.fillStyle = tile.speaking ? accent : '#64748b';
       ctx.fill();
+
+      ctx.restore();
 
       // Name label
       ctx.fillStyle = '#ffffff';
