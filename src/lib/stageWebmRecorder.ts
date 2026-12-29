@@ -265,6 +265,9 @@ function startCanvasCapture(
   }
 
   const imageCache = new Map<string, HTMLImageElement>();
+  const svgCache = new Map<string, { img: HTMLImageElement; updatedAt: number; url: string; pending: boolean }>();
+  const serializer = typeof XMLSerializer !== 'undefined' ? new XMLSerializer() : null;
+
   const getImage = (url: string): HTMLImageElement | null => {
     if (!url) return null;
     const existing = imageCache.get(url);
@@ -274,6 +277,40 @@ function startCanvasCapture(
     img.src = url;
     imageCache.set(url, img);
     return null;
+  };
+
+  const getLiveSvgImage = (key: string, svgEl: SVGSVGElement | null, nowMs: number): HTMLImageElement | null => {
+    if (!svgEl || !serializer) return null;
+    const entry = svgCache.get(key);
+    if (!entry || (!entry.pending && nowMs - entry.updatedAt >= 120)) {
+      const cloned = svgEl.cloneNode(true) as SVGSVGElement;
+      cloned.setAttribute('xmlns', 'http://www.w3.org/2000/svg');
+      if (!cloned.getAttribute('width')) cloned.setAttribute('width', '400');
+      if (!cloned.getAttribute('height')) cloned.setAttribute('height', '400');
+      const markup = serializer.serializeToString(cloned);
+      const blob = new Blob([markup], { type: 'image/svg+xml;charset=utf-8' });
+      const blobUrl = URL.createObjectURL(blob);
+      const nextImg = new Image();
+      const prevUrl = entry?.url ?? '';
+      const nextEntry = {
+        img: entry?.img ?? nextImg,
+        updatedAt: nowMs,
+        url: blobUrl,
+        pending: true,
+      };
+      nextImg.onload = () => {
+        if (prevUrl) URL.revokeObjectURL(prevUrl);
+        svgCache.set(key, { img: nextImg, updatedAt: performance.now(), url: blobUrl, pending: false });
+      };
+      nextImg.onerror = () => {
+        URL.revokeObjectURL(blobUrl);
+        svgCache.set(key, { img: nextEntry.img, updatedAt: performance.now(), url: prevUrl, pending: false });
+      };
+      nextImg.src = blobUrl;
+      svgCache.set(key, nextEntry);
+    }
+    const latest = svgCache.get(key);
+    return latest && latest.img.complete && latest.img.naturalWidth > 0 ? latest.img : null;
   };
 
   let running = true;
@@ -331,6 +368,55 @@ function startCanvasCapture(
       ctx.lineWidth = tile.camera === 'spotlight' || tile.speaking ? 3 : 1.5;
       ctx.strokeStyle = accent;
       ctx.stroke();
+
+      const liveTileEl =
+        typeof document !== 'undefined'
+          ? (document.querySelector(`[data-window-id="${tile.windowId}"][data-render-mode="live-rig"]`) as HTMLElement | null)
+          : null;
+      const liveHabitatSvg = liveTileEl?.querySelector('[data-habitat-dna] svg') as SVGSVGElement | null;
+      const liveAvatarSvg = liveTileEl?.querySelector('[data-testid="rigforge-live-stage"] svg[role="img"]') as SVGSVGElement | null;
+
+      if (liveTileEl && liveAvatarSvg) {
+        ctx.save();
+        drawRoundedRect(ctx, tx, ty, tw, th, 14);
+        ctx.clip();
+        const habImg = getLiveSvgImage(`${tile.windowId}:hab`, liveHabitatSvg, nowMs);
+        if (habImg) {
+          ctx.drawImage(habImg, tx, ty, tw, th);
+        }
+        const avImg = getLiveSvgImage(`${tile.windowId}:av`, liveAvatarSvg, nowMs);
+        if (avImg) {
+          const avSize = Math.min(tw * 0.92, th * 0.84);
+          ctx.drawImage(avImg, tx + (tw - avSize) / 2, ty + th - avSize - 26, avSize, avSize);
+        }
+        ctx.restore();
+
+        drawRoundedRect(ctx, tx, ty, tw, th, 14);
+        ctx.lineWidth = tile.camera === 'spotlight' || tile.speaking ? 3 : 1.5;
+        ctx.strokeStyle = accent;
+        ctx.stroke();
+
+        if (tile.habitatLabel) {
+          ctx.fillStyle = 'rgba(226, 232, 240, 0.86)';
+          ctx.font = '10px ui-monospace, SFMono-Regular, monospace';
+          ctx.fillText(tile.habitatLabel.slice(0, 26), tx + 14, ty + 18);
+        }
+
+        // Bottom name bar overlay matching live rig tile
+        const footerH = 40;
+        ctx.save();
+        drawRoundedRect(ctx, tx, ty + th - footerH, tw, footerH, 14);
+        ctx.clip();
+        ctx.fillStyle = 'rgba(9, 12, 18, 0.72)';
+        ctx.fillRect(tx, ty + th - footerH, tw, footerH);
+        ctx.restore();
+
+        ctx.fillStyle = '#f8fafc';
+        ctx.font = 'bold 13px system-ui, sans-serif';
+        ctx.fillText(tile.name.slice(0, 24), tx + 14, ty + th - 15);
+        ctx.restore();
+        continue;
+      }
 
       // Subtle habitat label in top-left matching live tile header
       if (tile.habitatLabel) {

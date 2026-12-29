@@ -133,7 +133,13 @@ export function validateRigForge(input: unknown): ValidationResult<RigForgeChara
     }
     const transitions = Array.isArray(sm.transitions) ? sm.transitions : [];
     transitions.forEach((tr, idx) => {
-      if (!tr || typeof tr !== 'object') return;
+      if (!tr || typeof tr !== 'object') {
+        issues.push({
+          field: `stateMachine.transitions[${idx}]`,
+          message: 'Transition entry must be an object.',
+        });
+        return;
+      }
       const t = tr as Record<string, unknown>;
       if (!states.some((s) => s && s.id === t.to)) {
         issues.push({
@@ -141,11 +147,60 @@ export function validateRigForge(input: unknown): ValidationResult<RigForgeChara
           message: `Transition target "${String(t.to)}" does not exist in states.`,
         });
       }
+      if (
+        !Array.isArray(t.triggerKeywords) ||
+        !t.triggerKeywords.every((kw) => typeof kw === 'string')
+      ) {
+        issues.push({
+          field: `stateMachine.transitions[${idx}].triggerKeywords`,
+          message: 'Transition triggerKeywords must be an array of strings.',
+        });
+      }
     });
   }
 
   if (!Array.isArray(obj.knowledgeBase)) {
     issues.push({ field: 'knowledgeBase', message: 'knowledgeBase must be an array.' });
+  } else {
+    obj.knowledgeBase.forEach((entry, idx) => {
+      if (!entry || typeof entry !== 'object') {
+        issues.push({
+          field: `knowledgeBase[${idx}]`,
+          message: 'Knowledge base entry must be an object.',
+        });
+        return;
+      }
+      const kb = entry as Record<string, unknown>;
+      if (!Array.isArray(kb.tags) || !kb.tags.every((t) => typeof t === 'string')) {
+        issues.push({
+          field: `knowledgeBase[${idx}].tags`,
+          message: 'Knowledge base entry tags must be an array of strings.',
+        });
+      }
+    });
+  }
+
+  if (obj.rigProfile !== undefined) {
+    if (!obj.rigProfile || typeof obj.rigProfile !== 'object' || Array.isArray(obj.rigProfile)) {
+      issues.push({ field: 'rigProfile', message: 'rigProfile must be a valid object when provided.' });
+    } else {
+      const rp = obj.rigProfile as Record<string, unknown>;
+      if (!rp.visual || typeof rp.visual !== 'object') {
+        issues.push({ field: 'rigProfile.visual', message: 'rigProfile.visual object is required.' });
+      }
+      if (!rp.personality || typeof rp.personality !== 'object') {
+        issues.push({
+          field: 'rigProfile.personality',
+          message: 'rigProfile.personality object is required.',
+        });
+      }
+      if (!rp.movement || typeof rp.movement !== 'object') {
+        issues.push({
+          field: 'rigProfile.movement',
+          message: 'rigProfile.movement object is required.',
+        });
+      }
+    }
   }
 
   if (!Array.isArray(obj.constraints)) {
@@ -253,7 +308,8 @@ export function evaluateStateMachine(
   currentStateId: string,
   inputText: string,
 ): TransitionResult {
-  const lower = inputText.toLowerCase();
+  // Always prepend a leading space so word-boundary keywords (e.g. " hi") match at index 0 too.
+  const lower = ` ${inputText.toLowerCase()}`;
   const validCurrent = character.stateMachine.states.some((s) => s.id === currentStateId)
     ? currentStateId
     : character.stateMachine.initialState;
@@ -262,14 +318,15 @@ export function evaluateStateMachine(
     const matchesFrom = transition.from === '*' || transition.from === validCurrent;
     if (!matchesFrom) continue;
 
+    if (!Array.isArray(transition.triggerKeywords)) continue;
     const matchedKeyword = transition.triggerKeywords.find((kw) =>
-      lower.includes(kw.toLowerCase()),
+      typeof kw === 'string' && kw.length > 0 && lower.includes(kw.toLowerCase()),
     );
     if (matchedKeyword) {
       return {
         nextStateId: transition.to,
         changed: transition.to !== validCurrent,
-        reason: `${transition.reason} (trigger: "${matchedKeyword}")`,
+        reason: `${transition.reason} (trigger: "${matchedKeyword.trim() || matchedKeyword}")`,
       };
     }
   }
@@ -288,6 +345,55 @@ export function slugifyCharacterId(name: string): string {
     .replace(/[^a-z0-9]+/g, '-')
     .replace(/^-+|-+$/g, '');
   return cleaned || `character-${Date.now()}`;
+}
+
+export type CharacterImportMode = 'replace' | 'copy';
+
+export interface ResolvedCharacterImport {
+  character: RigForgeCharacter;
+  replacedExisting: boolean;
+  existingId: string | null;
+}
+
+/**
+ * Resolves importing a `.rigforge` package against the loaded roster.
+ * - `replace`: keeps the exact `id` so mounted stage windows update in place.
+ * - `copy`: generates a unique suffixed `id` so both entries coexist.
+ */
+export function resolveCharacterImport(
+  existingCharacters: RigForgeCharacter[],
+  incoming: RigForgeCharacter,
+  mode: CharacterImportMode,
+  now = new Date(),
+): ResolvedCharacterImport {
+  const existing = existingCharacters.find((c) => c.id === incoming.id) ?? null;
+  if (!existing || mode === 'replace') {
+    return {
+      character: {
+        ...incoming,
+        updatedAt: now.toISOString(),
+      },
+      replacedExisting: Boolean(existing),
+      existingId: existing ? existing.id : null,
+    };
+  }
+
+  let candidateId = `${incoming.id}-${now.getTime().toString(36).slice(-3)}`;
+  let suffix = 2;
+  while (existingCharacters.some((c) => c.id === candidateId)) {
+    candidateId = `${incoming.id}-${suffix}`;
+    suffix += 1;
+  }
+
+  return {
+    character: {
+      ...incoming,
+      id: candidateId,
+      updatedAt: now.toISOString(),
+    },
+    replacedExisting: false,
+    existingId: existing.id,
+  };
 }
 
 export function createBlankCharacter(partialName = 'New Agent'): RigForgeCharacter {

@@ -1,3 +1,5 @@
+import type { AvatarProfile as RigForgeAvatarProfile } from '../vendor/rigforge/engine/types';
+
 export type AgentRole = 'director' | 'friendbot';
 export type StageRoomId = 'stage' | 'private';
 
@@ -58,6 +60,8 @@ export interface BehaviorState {
   label: string;
   instruction: string;
   toneBias: string;
+  rigEmotion?: string;
+  rigGesture?: string;
 }
 
 export interface BehaviorTransition {
@@ -106,6 +110,8 @@ export interface RigForgeCharacter {
   stateMachine: BehaviorStateMachine;
   knowledgeBase: KnowledgeEntry[];
   mcpTools: string[];
+  /** Optional full Rig Forge SVG/rig profile for live animated rendering on Stage. */
+  rigProfile?: RigForgeAvatarProfile;
   updatedAt: string;
 }
 

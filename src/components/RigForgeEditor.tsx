@@ -4,6 +4,7 @@ import { AgentAvatar } from './AgentAvatar';
 import {
   createBlankCharacter,
   parseRigForgeJson,
+  resolveCharacterImport,
   serializeRigForge,
   validateRigForge,
 } from '../lib/rigforge';
@@ -60,6 +61,10 @@ export function RigForgeEditor({
   const [rawJsonDraft, setRawJsonDraft] = useState(() => (active ? serializeRigForge(active) : ''));
   const [jsonError, setJsonError] = useState<string | null>(null);
   const [importNotice, setImportNotice] = useState<string | null>(null);
+  const [pendingDuplicate, setPendingDuplicate] = useState<{
+    incoming: RigForgeCharacter;
+    existingName: string;
+  } | null>(null);
   const [voiceFeedback, setVoiceFeedback] = useState<string | null>(null);
   const [newKbTitle, setNewKbTitle] = useState('');
   const [newKbTags, setNewKbTags] = useState('');
@@ -128,9 +133,25 @@ export function RigForgeEditor({
     URL.revokeObjectURL(url);
   };
 
+  const commitImportedCharacter = (incoming: RigForgeCharacter, mode: 'replace' | 'copy') => {
+    const resolved = resolveCharacterImport(characters, incoming, mode);
+    onSaveCharacter(resolved.character);
+    onSelectId(resolved.character.id);
+    setRawJsonDraft(serializeRigForge(resolved.character));
+    setPendingDuplicate(null);
+    setImportNotice(
+      resolved.replacedExisting
+        ? `Updated existing character "${resolved.character.name}" (${resolved.character.id}) in place. Mounted stage windows now use the new version.`
+        : resolved.existingId
+          ? `Imported copy "${resolved.character.name}" as "${resolved.character.id}".`
+          : `Imported .rigforge package "${resolved.character.name}"${resolved.character.rigProfile ? ' with live Rig Forge rig.' : '.'}`,
+    );
+  };
+
   const handleImportFile = async (file: File | null) => {
     if (!file) return;
     setImportNotice(null);
+    setPendingDuplicate(null);
     const text = await file.text();
     const parsed = parseRigForgeJson(text);
     if (!parsed.ok || !parsed.value) {
@@ -138,15 +159,11 @@ export function RigForgeEditor({
       return;
     }
     const existing = characters.find((c) => c.id === parsed.value!.id);
-    const imported: RigForgeCharacter = {
-      ...parsed.value,
-      id: existing ? `${parsed.value.id}-${Date.now().toString(36).slice(-3)}` : parsed.value.id,
-      updatedAt: new Date().toISOString(),
-    };
-    onSaveCharacter(imported);
-    onSelectId(imported.id);
-    setRawJsonDraft(serializeRigForge(imported));
-    setImportNotice(`Imported .rigforge package "${imported.name}".`);
+    if (existing) {
+      setPendingDuplicate({ incoming: parsed.value, existingName: existing.name });
+      return;
+    }
+    commitImportedCharacter(parsed.value, 'replace');
   };
 
   const handleApplyRawJson = () => {
@@ -316,6 +333,12 @@ export function RigForgeEditor({
                 <span className={validation.ok ? 'text-emerald-700 dark:text-emerald-400' : 'text-rose-700 dark:text-rose-400'}>
                   {validation.ok ? 'Schema valid' : `${validation.issues.length} validation issue(s)`}
                 </span>
+                {active.rigProfile && (
+                  <>
+                    <span className="mx-1.5" aria-hidden="true">·</span>
+                    <span className="text-blue-700 dark:text-blue-400">Live Rig</span>
+                  </>
+                )}
               </p>
             </div>
           </div>
@@ -350,8 +373,50 @@ export function RigForgeEditor({
           </div>
         </div>
 
+        {pendingDuplicate && (
+          <div
+            data-testid="import-duplicate-banner"
+            className="flex flex-wrap items-center justify-between gap-3 border-b border-amber-300/70 bg-amber-50 px-5 py-3 text-xs text-amber-950 dark:border-amber-500/40 dark:bg-amber-950/35 dark:text-amber-100"
+          >
+            <p className="min-w-0">
+              A character named <strong>{pendingDuplicate.existingName}</strong> already uses ID{' '}
+              <code className="font-mono">{pendingDuplicate.incoming.id}</code>. Update it in place
+              (keeps mounted stage windows & rooms) or import as a separate copy?
+            </p>
+            <div className="flex shrink-0 items-center gap-2">
+              <button
+                type="button"
+                data-testid="import-replace-btn"
+                onClick={() => commitImportedCharacter(pendingDuplicate.incoming, 'replace')}
+                className="rounded-md bg-amber-600 px-3 py-1.5 font-medium text-white hover:bg-amber-500"
+              >
+                Update Existing
+              </button>
+              <button
+                type="button"
+                data-testid="import-copy-btn"
+                onClick={() => commitImportedCharacter(pendingDuplicate.incoming, 'copy')}
+                className="rounded-md border border-amber-400/60 bg-white px-3 py-1.5 font-medium text-amber-900 hover:bg-amber-100 dark:border-amber-500/40 dark:bg-slate-900 dark:text-amber-100 dark:hover:bg-amber-900/40"
+              >
+                Import as Copy
+              </button>
+              <button
+                type="button"
+                data-testid="import-cancel-btn"
+                onClick={() => setPendingDuplicate(null)}
+                className="rounded-md px-2 py-1.5 text-amber-800 hover:bg-amber-100 dark:text-amber-200 dark:hover:bg-amber-900/40"
+              >
+                Cancel
+              </button>
+            </div>
+          </div>
+        )}
+
         {importNotice && (
-          <div className="border-b border-slate-200 bg-slate-50 px-5 py-2.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300">
+          <div
+            data-testid="import-notice"
+            className="border-b border-slate-200 bg-slate-50 px-5 py-2.5 text-xs text-slate-700 dark:border-slate-800 dark:bg-slate-900/60 dark:text-slate-300"
+          >
             {importNotice}
           </div>
         )}
