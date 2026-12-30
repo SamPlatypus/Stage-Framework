@@ -145,30 +145,302 @@ function slugifyReactionLabel(label: string): string {
     .replace(/^-+|-+$/g, '');
 }
 
+const MAX_SAFE_REGEX_LENGTH = 120;
+const MAX_SAFE_REGEX_QUANTIFIERS = 8;
+
+function isWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && /[a-z0-9_]/i.test(ch));
+}
+
+function isEmoticonParen(pattern: string, idx: number): boolean {
+  const ch = pattern[idx];
+  if (ch !== '(' && ch !== ')') return false;
+  const prev1 = pattern[idx - 1];
+  const prev2 = pattern[idx - 2];
+  if (prev1 && /[:;=8]/.test(prev1) && prev2 !== '\\') return true;
+  if (prev1 && /[-'^o]/.test(prev1) && prev2 && /[:;=8]/.test(prev2)) return true;
+  return false;
+}
+
+/**
+ * Checks whether a pattern contains a real unescaped bracket character class `[...]`.
+ */
+function hasUnescapedBracketClass(pattern: string): boolean {
+  for (let i = 0; i < pattern.length; i += 1) {
+    if (pattern[i] === '\\') {
+      i += 1;
+      continue;
+    }
+    if (pattern[i] === '[') {
+      let j = i + 1;
+      if (j < pattern.length && pattern[j] === '^') j += 1;
+      if (j < pattern.length && pattern[j] === ']') j += 1;
+      for (; j < pattern.length; j += 1) {
+        if (pattern[j] === '\\') {
+          j += 1;
+          continue;
+        }
+        if (pattern[j] === ']') return true;
+      }
+      return false;
+    }
+  }
+  return false;
+}
+
+/**
+ * Detects regex constructs that literal token matching cannot express (e.g. `\d+`, `[xyz]`,
+ * `colou?r`, `\w{2,4}`). Bare punctuation (`...`, `?`, `*`, `+`), smileys (`:)`, `:(`),
+ * and plain word alternations (`hi|hello`) stay on the literal matcher.
+ */
+function hasNonLiteralRegexSyntax(pattern: string): boolean {
+  if (/\\[dDwWsS]/.test(pattern)) return true;
+  if (hasUnescapedBracketClass(pattern)) return true;
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (ch === '?' || ch === '+' || ch === '*') {
+      const prev = pattern[i - 1];
+      if (!prev || /\s/.test(prev) || prev === '(' || prev === '|' || prev === '?' || prev === '+' || prev === '*') {
+        continue;
+      }
+      const prevIsEscapedAtom = i >= 2 && pattern[i - 2] === '\\' && !/[()|[\]{}^$.?*+]/.test(prev);
+      if (ch === '?') {
+        const next = pattern[i + 1];
+        if (prev === ')' || prev === ']' || prevIsEscapedAtom || (next && /[a-z0-9\\([]/i.test(next))) {
+          return true;
+        }
+      } else if (prev === ')' || prev === ']' || prevIsEscapedAtom || /[a-z0-9]/i.test(prev)) {
+        return true;
+      }
+    }
+    if (ch === '{') {
+      const braceMatch = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(i));
+      if (braceMatch && i > 0 && pattern[i - 1] !== ' ' && pattern[i - 1] !== '(' && pattern[i - 1] !== '|') {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
+/**
+ * Conservative ReDoS guard before compiling `new RegExp(pattern, 'i')`.
+ * Rejects backreferences, lookarounds, overly long patterns, excessive quantifiers,
+ * repeated wildcards (`.*.*`), and quantified groups containing quantifiers or alternation.
+ */
+function isSafeLinearRegex(pattern: string): boolean {
+  if (!pattern || pattern.length > MAX_SAFE_REGEX_LENGTH) return false;
+  if (/\\(?:[1-9]|k<)/.test(pattern)) return false;
+  if (/\(\?(?:[=!<])/.test(pattern)) return false;
+
+  const stack: Array<{ hasQuantifier: boolean; hasAlternation: boolean }> = [
+    { hasQuantifier: false, hasAlternation: false },
+  ];
+  let inCharClass = false;
+  let totalQuantifiers = 0;
+  let dotStarCount = 0;
+  let prevTokenQuantified = false;
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+
+    if (ch === '\\') {
+      i += 1;
+      if (i >= pattern.length) return false;
+      prevTokenQuantified = false;
+      continue;
+    }
+
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      continue;
+    }
+
+    if (ch === '[') {
+      inCharClass = true;
+      prevTokenQuantified = false;
+      continue;
+    }
+
+    if (ch === '(') {
+      if (pattern[i + 1] === '?' && pattern[i + 2] === ':') {
+        i += 2;
+      }
+      stack.push({ hasQuantifier: false, hasAlternation: false });
+      prevTokenQuantified = false;
+      continue;
+    }
+
+    if (ch === ')') {
+      if (stack.length <= 1) return false;
+      const closed = stack.pop()!;
+      const parent = stack[stack.length - 1];
+      if (closed.hasQuantifier) parent.hasQuantifier = true;
+
+      const next = pattern[i + 1];
+      const isQuant =
+        next === '*' ||
+        next === '+' ||
+        next === '?' ||
+        (next === '{' && /^\{\d+(?:,\d*)?\}/.test(pattern.slice(i + 1)));
+      if (isQuant && (closed.hasQuantifier || closed.hasAlternation)) {
+        return false;
+      }
+      prevTokenQuantified = false;
+      continue;
+    }
+
+    if (ch === '|') {
+      stack[stack.length - 1].hasAlternation = true;
+      prevTokenQuantified = false;
+      continue;
+    }
+
+    if (ch === '.' && (pattern[i + 1] === '*' || pattern[i + 1] === '+')) {
+      dotStarCount += 1;
+      if (dotStarCount > 1) return false;
+    }
+
+    let quantLen = 0;
+    if (ch === '*' || ch === '+' || ch === '?') {
+      quantLen = 1;
+    } else if (ch === '{') {
+      const m = /^\{\d+(?:,\d*)?\}/.exec(pattern.slice(i));
+      if (m) quantLen = m[0].length;
+    }
+
+    if (quantLen > 0) {
+      const isLazy = ch === '?' && prevTokenQuantified;
+      if (!isLazy) {
+        totalQuantifiers += 1;
+        if (totalQuantifiers > MAX_SAFE_REGEX_QUANTIFIERS) return false;
+        stack[stack.length - 1].hasQuantifier = true;
+        prevTokenQuantified = ch !== '?';
+      } else {
+        prevTokenQuantified = false;
+      }
+      i += quantLen - 1;
+      continue;
+    }
+
+    prevTokenQuantified = false;
+  }
+
+  return !inCharClass && stack.length === 1;
+}
+
+/**
+ * Strips one balanced outer grouping pair `(...)` or `(?:...)` if and only if
+ * the opening `(` matches the final `)`. Never alters smileys like `:)` or `:(`.
+ */
+function peelOuterGroup(pattern: string): string {
+  if (!pattern.startsWith('(') || !pattern.endsWith(')')) return pattern;
+  let depth = 0;
+  let inCharClass = false;
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '\\') {
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      if (ch === ']') inCharClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      continue;
+    }
+    if (isEmoticonParen(pattern, i)) continue;
+    if (ch === '(') {
+      depth += 1;
+    } else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0 && i < pattern.length - 1) {
+        return pattern;
+      }
+    }
+  }
+  if (depth !== 0) return pattern;
+  const inner = pattern.slice(1, -1);
+  return inner.startsWith('?:') ? inner.slice(2) : inner;
+}
+
+/**
+ * Splits a pattern on top-level unescaped `|` while preserving emoticons (`:(|:)`),
+ * escaped pipes (`\|`), and bracket classes (`[a|b]`).
+ */
+function splitTopLevelPipe(pattern: string): string[] {
+  const parts: string[] = [];
+  let current = '';
+  let inCharClass = false;
+  let depth = 0;
+
+  for (let i = 0; i < pattern.length; i += 1) {
+    const ch = pattern[i];
+    if (ch === '\\' && i + 1 < pattern.length) {
+      current += ch + pattern[i + 1];
+      i += 1;
+      continue;
+    }
+    if (inCharClass) {
+      current += ch;
+      if (ch === ']') inCharClass = false;
+      continue;
+    }
+    if (ch === '[') {
+      inCharClass = true;
+      current += ch;
+      continue;
+    }
+    if (!isEmoticonParen(pattern, i)) {
+      if (ch === '(') {
+        depth += 1;
+        current += ch;
+        continue;
+      }
+      if (ch === ')' && depth > 0) {
+        depth -= 1;
+        current += ch;
+        continue;
+      }
+    }
+    if (ch === '|' && depth === 0) {
+      parts.push(current);
+      current = '';
+      continue;
+    }
+    current += ch;
+  }
+  parts.push(current);
+  return parts;
+}
+
 /**
  * Safely splits a Rig Forge `ReactionRule.pattern` (plain words, pipe-separated terms,
- * simple regex anchors/groups, punctuation, or emojis) into literal match tokens.
- * Avoids executing arbitrary user regexes so malformed or catastrophic patterns cannot hang.
+ * simple regex anchors/groups, escaped/literal smileys, punctuation, or emojis) into
+ * literal match tokens without stripping literal parentheses from emoticons.
  */
 function extractSafePatternTokens(rawPattern: string): string[] {
   const cleaned = rawPattern
     .trim()
     .replace(/^\(\?i\)/, '')
-    .replace(/\(\?:/g, '(')
-    .replace(/\\b/g, '')
-    .replace(/[\^$]/g, '');
+    .replace(/^\^/, '')
+    .replace(/(?<!\\)\$$/, '')
+    .replace(/\\b/g, '');
 
-  // Peel one outer grouping pair if present, e.g. "(hi|hello|hey)"
-  const unwrapped =
-    cleaned.startsWith('(') && cleaned.endsWith(')') && cleaned.indexOf(')', 1) === cleaned.length - 1
-      ? cleaned.slice(1, -1)
-      : cleaned;
+  const unwrapped = peelOuterGroup(cleaned);
+  const parts = splitTopLevelPipe(unwrapped);
 
   const out: string[] = [];
-  for (const part of unwrapped.split(/[|,]/)) {
+  for (const part of parts) {
     const token = part
       .replace(/\\([.*+?^${}()|[\]\\/])/g, '$1')
-      .replace(/[()]/g, '')
       .trim()
       .toLowerCase();
     if (token.length > 0 && token.length <= 64) {
@@ -178,16 +450,12 @@ function extractSafePatternTokens(rawPattern: string): string[] {
   return out;
 }
 
-function isWordChar(ch: string | undefined): boolean {
-  return Boolean(ch && /[a-z0-9_]/i.test(ch));
-}
-
 function matchLiteralToken(lowerInput: string, token: string): boolean {
   const startsWord = isWordChar(token[0]);
   const endsWord = isWordChar(token[token.length - 1]);
 
   if (!startsWord && !endsWord) {
-    // Punctuation or emoji token (e.g. ":)", "<3", "!?", "...", "🔥")
+    // Punctuation, smiley, or emoji token (e.g. ":)", ":(", "<3", "!?", "...", "🔥")
     return lowerInput.includes(token);
   }
 
@@ -203,9 +471,29 @@ function matchLiteralToken(lowerInput: string, token: string): boolean {
   return false;
 }
 
+function matchReactionPattern(rawPattern: string, trimmedInput: string, lowerInput: string): string | null {
+  const normalized = rawPattern.trim().replace(/^\(\?i\)/, '');
+  if (!normalized) return null;
+
+  if (hasNonLiteralRegexSyntax(normalized) && isSafeLinearRegex(normalized)) {
+    try {
+      const regex = new RegExp(normalized, 'i');
+      const hit = regex.exec(trimmedInput);
+      if (hit) return hit[0].slice(0, 40) || normalized;
+      return null;
+    } catch {
+      // Invalid regex (e.g. `C++`): fall through to literal token matching
+    }
+  }
+
+  const tokens = extractSafePatternTokens(rawPattern);
+  return tokens.find((tok) => matchLiteralToken(lowerInput, tok)) ?? null;
+}
+
 /**
- * Evaluates `profile.personality.reactions` directly in O(n) safe time without regex compilation.
- * Supports plain words, pipe-separated groups, punctuation/emojis, and question triggers.
+ * Evaluates `profile.personality.reactions` safely in Stage Framework.
+ * Supports plain words, pipe-separated groups, literal/escaped smileys (`:)`, `:(`),
+ * punctuation/emojis, safe linear regexes (`\d+`, `[xyz]`, `colou?r`), and question triggers.
  */
 export function evaluateRigForgeReactions(
   profile: Pick<AvatarProfile, 'personality'> | null | undefined,
@@ -240,8 +528,8 @@ export function evaluateRigForgeReactions(
   for (const rule of reactions) {
     if (!rule || rule.triggerType === 'silence') continue;
 
-    const tokens = typeof rule.pattern === 'string' ? extractSafePatternTokens(rule.pattern) : [];
-    const matchedToken = tokens.find((tok) => matchLiteralToken(lower, tok));
+    const matchedToken =
+      typeof rule.pattern === 'string' ? matchReactionPattern(rule.pattern, trimmed, lower) : null;
 
     if (matchedToken) {
       const emotion: EmotionId = VALID_EMOTIONS.has(rule.emotion) ? rule.emotion : defaultEmotion;

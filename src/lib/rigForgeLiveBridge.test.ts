@@ -168,7 +168,7 @@ test('evaluateRigForgeReactions handles pipe patterns, punctuation/emoji, questi
       id: 'emoji-rule',
       label: 'Sparkle cheer',
       triggerType: 'praise',
-      pattern: '(✨|:)|<3)',
+      pattern: '(✨|:\\)|<3)',
       emotion: 'happy',
       gesture: 'bounce',
       intensity: 85,
@@ -225,21 +225,156 @@ test('evaluateRigForgeReactions handles pipe patterns, punctuation/emoji, questi
   // Silence rule is never fired by user text
   assert.equal(evaluateRigForgeReactions(profile, 'quiet day').matched, false);
 
-  // ReDoS-style malformed pattern never throws or hangs
-  profile.personality.reactions.unshift({
-    id: 'bad-re',
-    label: 'Broken regex',
-    triggerType: 'keyword',
-    pattern: '((a+)+)+$',
-    emotion: 'angry',
-    gesture: 'bristle',
-    intensity: 70,
-    delayMs: 0,
-    toneNote: 'tense',
-    responseLine: 'Should not hang',
-  });
-  const safeRes = evaluateRigForgeReactions(profile, 'a'.repeat(50) + '!');
-  assert.equal(safeRes.matched, false);
+  // ReDoS-style malformed patterns never throw or hang
+  for (const badPattern of ['((a+)+)+$', '(a|aa)+$', '(a?)+$', '.*.*.*boom']) {
+    profile.personality.reactions.unshift({
+      id: `bad-re-${badPattern}`,
+      label: 'Broken regex',
+      triggerType: 'keyword',
+      pattern: badPattern,
+      emotion: 'angry',
+      gesture: 'bristle',
+      intensity: 70,
+      delayMs: 0,
+      toneNote: 'tense',
+      responseLine: 'Should not hang',
+    });
+    const safeRes = evaluateRigForgeReactions(profile, 'a'.repeat(50) + '!');
+    assert.equal(safeRes.matched, false, `Expected safe rejection for ${badPattern}`);
+    profile.personality.reactions.shift();
+  }
+});
+
+test('evaluateRigForgeReactions distinguishes smileys, keeps bare punctuation literal, and supports safe regexes', () => {
+  const profile = cloneProfile(BUILTIN_PROFILES.find((p) => p.id === 'pip-frog')!);
+  profile.personality.reactions = [
+    {
+      id: 'happy-smiley',
+      label: 'Happy smiley',
+      triggerType: 'praise',
+      pattern: ':)|:-)',
+      emotion: 'happy',
+      gesture: 'bounce',
+      intensity: 80,
+      delayMs: 0,
+      toneNote: 'cheerful',
+      responseLine: 'Smiles back!',
+    },
+    {
+      id: 'sad-smiley',
+      label: 'Sad smiley',
+      triggerType: 'keyword',
+      pattern: ':\\(|:-\\(',
+      emotion: 'sad',
+      gesture: 'droop',
+      intensity: 75,
+      delayMs: 0,
+      toneNote: 'gentle',
+      responseLine: 'Aww, what happened?',
+    },
+    {
+      id: 'dots',
+      label: 'Dots',
+      triggerType: 'keyword',
+      pattern: '...',
+      emotion: 'curious',
+      gesture: 'tilt',
+      intensity: 60,
+      delayMs: 0,
+      toneNote: 'pensive',
+      responseLine: 'Thinking...',
+    },
+    {
+      id: 'price',
+      label: 'Price',
+      triggerType: 'keyword',
+      pattern: '$50',
+      emotion: 'surprised',
+      gesture: 'bounce',
+      intensity: 60,
+      delayMs: 0,
+      toneNote: 'alert',
+      responseLine: 'Fifty bucks!',
+    },
+    {
+      id: 'digits',
+      label: 'Digits',
+      triggerType: 'keyword',
+      pattern: '\\d+',
+      emotion: 'focused',
+      gesture: 'leanIn',
+      intensity: 70,
+      delayMs: 0,
+      toneNote: 'exact',
+      responseLine: 'Got a number!',
+    },
+    {
+      id: 'char-class',
+      label: 'XYZ',
+      triggerType: 'keyword',
+      pattern: '[xyz]',
+      emotion: 'surprised',
+      gesture: 'recoil',
+      intensity: 70,
+      delayMs: 0,
+      toneNote: 'alert',
+      responseLine: 'Spotted x, y, or z!',
+    },
+    {
+      id: 'optional-u',
+      label: 'Color spelling',
+      triggerType: 'keyword',
+      pattern: 'colou?r',
+      emotion: 'empathetic',
+      gesture: 'nod',
+      intensity: 65,
+      delayMs: 0,
+      toneNote: 'warm',
+      responseLine: 'Nice shade!',
+    },
+  ];
+
+  // Smileys must NOT collapse to ':'
+  assert.equal(evaluateRigForgeReactions(profile, 'note: hello').matched, false);
+  const happyHit = evaluateRigForgeReactions(profile, 'feeling good :)');
+  assert.equal(happyHit.matched, true);
+  assert.equal(happyHit.rule?.id, 'happy-smiley');
+  assert.equal(happyHit.emotion, 'happy');
+
+  const happyNoseHit = evaluateRigForgeReactions(profile, 'hi :-)');
+  assert.equal(happyNoseHit.rule?.id, 'happy-smiley');
+
+  const sadHit = evaluateRigForgeReactions(profile, 'oh no :(');
+  assert.equal(sadHit.matched, true);
+  assert.equal(sadHit.rule?.id, 'sad-smiley');
+  assert.equal(sadHit.emotion, 'sad');
+
+  // Unescaped sad/happy alternation splits cleanly
+  const unescapedProfile = cloneProfile(profile);
+  unescapedProfile.personality.reactions = [
+    { ...profile.personality.reactions[0], pattern: ":(|:'(" },
+  ];
+  assert.equal(evaluateRigForgeReactions(unescapedProfile, 'hello :)').matched, false);
+  assert.equal(evaluateRigForgeReactions(unescapedProfile, 'note: hi').matched, false);
+  assert.equal(evaluateRigForgeReactions(unescapedProfile, 'aww :(').matched, true);
+  assert.equal(evaluateRigForgeReactions(unescapedProfile, "sniffling :'(").matched, true);
+
+  // Bare '...' matches literal ellipsis, NOT arbitrary 3 characters
+  assert.equal(evaluateRigForgeReactions(profile, 'plain words').matched, false);
+  assert.equal(evaluateRigForgeReactions(profile, 'well...').rule?.id, 'dots');
+
+  // Safe regexes: \d+, [xyz], colou?r
+  assert.equal(evaluateRigForgeReactions(profile, 'score 42').rule?.id, 'digits');
+  assert.equal(evaluateRigForgeReactions(profile, 'no numbers').matched, false);
+  assert.equal(evaluateRigForgeReactions(profile, 'try y').rule?.id, 'char-class');
+  assert.equal(evaluateRigForgeReactions(profile, 'abc').matched, false);
+  assert.equal(evaluateRigForgeReactions(profile, 'favorite color').rule?.id, 'optional-u');
+  assert.equal(evaluateRigForgeReactions(profile, 'favourite colour').rule?.id, 'optional-u');
+  assert.equal(evaluateRigForgeReactions(profile, 'colr').matched, false);
+
+  // Literal dollar amount preserved (not stripped into '50')
+  assert.equal(evaluateRigForgeReactions(profile, 'costs $50').rule?.id, 'price');
+  assert.equal(evaluateRigForgeReactions(profile, '50').rule?.id, 'digits');
 });
 
 test('evaluateStateMachine attaches matchedReaction and synthesizeLocalAgentReply speaks responseLine', () => {
