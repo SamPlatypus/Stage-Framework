@@ -430,8 +430,8 @@ function extractSafePatternTokens(rawPattern: string): string[] {
   const cleaned = rawPattern
     .trim()
     .replace(/^\(\?i\)/, '')
-    .replace(/^\^/, '')
-    .replace(/(?<!\\)\$$/, '')
+    .replace(/^\^(?=[a-z0-9(\\])/i, '')
+    .replace(/(?<=[a-z0-9)]|\\b)\$$/i, '')
     .replace(/\\b/g, '');
 
   const unwrapped = peelOuterGroup(cleaned);

@@ -375,6 +375,19 @@ test('evaluateRigForgeReactions distinguishes smileys, keeps bare punctuation li
   // Literal dollar amount preserved (not stripped into '50')
   assert.equal(evaluateRigForgeReactions(profile, 'costs $50').rule?.id, 'price');
   assert.equal(evaluateRigForgeReactions(profile, '50').rule?.id, 'digits');
+
+  // Emoticons ending in $ or starting with ^ keep their symbols intact
+  const symProfile = cloneProfile(profile);
+  symProfile.personality.reactions = [
+    { ...profile.personality.reactions[0], id: 'blush', pattern: ':$|:-$' },
+    { ...profile.personality.reactions[0], id: 'joy', pattern: '^_^' },
+    { ...profile.personality.reactions[0], id: 'mixed', pattern: 'yay|:$' },
+  ];
+  assert.equal(evaluateRigForgeReactions(symProfile, 'note: call me').matched, false);
+  assert.equal(evaluateRigForgeReactions(symProfile, 'oops :$').rule?.id, 'blush');
+  assert.equal(evaluateRigForgeReactions(symProfile, 'shy :-$').rule?.id, 'blush');
+  assert.equal(evaluateRigForgeReactions(symProfile, 'my_file').matched, false);
+  assert.equal(evaluateRigForgeReactions(symProfile, 'yay ^_^').rule?.id, 'joy');
 });
 
 test('evaluateStateMachine attaches matchedReaction and synthesizeLocalAgentReply speaks responseLine', () => {
