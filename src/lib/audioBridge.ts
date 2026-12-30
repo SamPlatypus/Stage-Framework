@@ -1,5 +1,11 @@
 import type { VoiceProfile } from './types';
 import { stageAudioMixer } from './stageAudioMixer';
+import { rigForgeAmbientHub } from './rigForgeAmbientHub';
+import {
+  formatTextForVoiceProfile,
+  pickSystemVoice,
+} from '../vendor/rigforge/engine/speechEngine';
+import type { VoiceProfile as RigForgeVoiceProfile } from '../vendor/rigforge/engine/voiceProfiles';
 
 export interface SpeakResult {
   used: 'kokoro' | 'browser-fallback' | 'none';
@@ -12,6 +18,8 @@ export interface SpeakOptions {
   roomId?: 'stage' | 'private';
   allowSimultaneous?: boolean;
   spatial?: { pan: number; gain: number };
+  /** Optional Rig Forge species voice profile for cadence/pitch/voice selection in fallback TTS. */
+  rigVoice?: RigForgeVoiceProfile;
 }
 
 let activeAudio: HTMLAudioElement | null = null;
@@ -63,6 +71,7 @@ export function setStageDuckingEnabled(enabled: boolean): void {
 
 export function setRoomAudioMuted(roomId: 'stage' | 'private', muted: boolean): void {
   stageAudioMixer.setRoomMuted(roomId, muted);
+  rigForgeAmbientHub.setRoomMuted(roomId, muted);
 }
 
 export function getStageAudioRecordStream(): MediaStream | null {
@@ -185,9 +194,15 @@ export async function speakWithVoiceProfile(
 
   if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
     return await new Promise<SpeakResult>((resolve) => {
-      const utterance = new SpeechSynthesisUtterance(text);
-      utterance.pitch = Math.min(2, Math.max(0.5, voice.pitch));
-      utterance.rate = Math.min(1.6, Math.max(0.6, voice.speed));
+      const rigVoice = options?.rigVoice;
+      const shapedText = rigVoice ? formatTextForVoiceProfile(text, rigVoice) : text;
+      const utterance = new SpeechSynthesisUtterance(shapedText || text);
+      utterance.pitch = Math.min(2, Math.max(0.5, rigVoice?.pitch ?? voice.pitch));
+      utterance.rate = Math.min(1.6, Math.max(0.6, rigVoice?.speed ?? voice.speed));
+      if (rigVoice) {
+        const picked = pickSystemVoice(window.speechSynthesis.getVoices(), rigVoice);
+        if (picked) utterance.voice = picked;
+      }
       utterance.onend = () => resolve({ used: 'browser-fallback' });
       utterance.onerror = () => resolve({ used: 'none', error: 'Browser speech synthesis unavailable.' });
       window.speechSynthesis.speak(utterance);

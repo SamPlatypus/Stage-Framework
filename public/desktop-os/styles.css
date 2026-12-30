@@ -2382,4 +2382,61 @@ body {
   color: #f59e0b;
 }
 
+/* Embedded live Rig Forge SVG stage (zero-Tailwind minimal layout rules) */
+.stage-tile.private-avatar-tile.live-rig-tile {
+  position: relative;
+}
+.stage-tile.live-rig-tile .stage-tile-header,
+.stage-tile.live-rig-tile .stage-tile-footer {
+  position: relative;
+  z-index: 6;
+}
+.stage-tile.live-rig-tile .stage-tile-header {
+  background: linear-gradient(180deg, rgba(2, 6, 23, 0.72), transparent);
+}
+.stage-tile.live-rig-tile .stage-tile-footer {
+  background: rgba(2, 6, 23, 0.78);
+  backdrop-filter: none;
+  -webkit-backdrop-filter: none;
+  margin-top: auto;
+}
+.rf-live-mount {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  border-radius: inherit;
+}
+.rf-live-mount .relative { position: relative; }
+.rf-live-mount .absolute { position: absolute; }
+.rf-live-mount .inset-0 { inset: 0; }
+.rf-live-mount .inset-x-0 { left: 0; right: 0; }
+.rf-live-mount .bottom-0 { bottom: 0; }
+.rf-live-mount .h-full { height: 100%; }
+.rf-live-mount .w-full { width: 100%; }
+.rf-live-mount .block { display: block; }
+.rf-live-mount .flex { display: flex; }
+.rf-live-mount .items-end { align-items: flex-end; }
+.rf-live-mount .justify-center { justify-content: center; }
+.rf-live-mount .overflow-hidden { overflow: hidden; }
+.rf-live-mount .pointer-events-none { pointer-events: none; }
+.rf-live-mount .select-none { user-select: none; }
+.rf-live-mount .px-1 { padding-left: 4px; padding-right: 4px; }
+.rf-live-mount .px-2 { padding-left: 8px; padding-right: 8px; }
+.rf-live-mount .pt-4 { padding-top: 16px; }
+.rf-live-mount .pt-5 { padding-top: 20px; }
+.rf-live-mount .pb-5 { padding-bottom: 20px; }
+.rf-live-mount .pb-6 { padding-bottom: 24px; }
+.rf-live-mount .max-w-\[380px\] { max-width: 380px; }
+.rf-live-mount .h-\[44\%\] { height: 44%; }
+.rf-live-mount .z-\[2\] { z-index: 2; }
+.rf-live-mount .z-\[3\] { z-index: 3; }
+.rf-live-mount .z-\[4\] { z-index: 4; }
+.rf-live-mount .z-\[5\] { z-index: 5; }
+.stage-spot-btn.live-toggle.active {
+  border-color: rgba(45, 212, 191, 0.7);
+  color: #5eead4;
+  background: rgba(20, 184, 166, 0.18);
+}
+
 

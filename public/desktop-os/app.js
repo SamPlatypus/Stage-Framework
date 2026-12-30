@@ -13,6 +13,10 @@
   let splitRatio = 0.65;
   let stageBusMuted = false;
   let privateBusMuted = false;
+  let ambientEnabled = false;
+  const preferSnapshotByChar = new Set();
+  const lastReactionByWin = new Map();
+  let reactionTriggerSeq = 0;
   let privateTranscriptOpen = false;
   let privateDensityMode = 'auto'; // 'auto' | 'compact' | 'standard'
   let lastSpeechRoom = null;
@@ -776,6 +780,7 @@
     if (stageEl) {
       stageEl.classList.toggle('compact', isCompact);
       stageEl.dataset.compactGrid = String(isCompact);
+      if (window.RigForgeLive) window.RigForgeLive.unmountDetached();
       stageEl.innerHTML = '';
       if (!pWins.length) {
         stageEl.innerHTML =
@@ -795,6 +800,12 @@
           const speaking = !w.muted && speakingState.has(w.windowId);
           const latestAgentMsg = [...w.messages].reverse().find((m) => m.role === 'agent');
           const speechSample = (latestAgentMsg && latestAgentMsg.text) || app.idleMood || `${c.name} ready.`;
+          const hasLiveRig = Boolean(window.RigForgeLive && window.RigForgeLive.isValidProfile(c.rigProfile));
+          const showLiveRig = hasLiveRig && !preferSnapshotByChar.has(c.id);
+          const lastRx = lastReactionByWin.get(w.windowId);
+          const liveEmotion = showLiveRig
+            ? (lastRx && lastRx.emotion) || (c.rigProfile.personality && c.rigProfile.personality.defaultEmotion) || 'neutral'
+            : 'neutral';
 
           const earHtml =
             app.earStyle === 'antenna'
@@ -811,11 +822,12 @@
                 : '';
 
           const tile = document.createElement('section');
-          tile.className = 'stage-tile private-avatar-tile';
+          tile.className = `stage-tile private-avatar-tile${showLiveRig ? ' live-rig-tile' : ''}`;
           tile.dataset.stageWin = w.windowId;
           tile.dataset.privateTile = c.name.toLowerCase();
           tile.dataset.idle = idle;
           tile.dataset.speaking = speaking ? 'true' : 'false';
+          tile.dataset.renderMode = showLiveRig ? 'live-rig' : 'snapshot';
           tile.dataset.viseme = 'REST';
           tile.setAttribute('aria-label', `${c.name} private crew tile`);
           tile.style.background = habitat.backgroundCss;
@@ -825,15 +837,22 @@
             ? `0 0 0 1px ${habitat.accentHex}, 0 0 26px ${habitat.accentHex}55`
             : `0 10px 28px rgba(0,0,0,0.45), 0 0 14px ${habitat.accentHex}22`;
 
+          const liveToggleBtn = hasLiveRig
+            ? `<button type="button" class="stage-spot-btn live-toggle ${showLiveRig ? 'active' : ''}" data-p-live="${escapeHtml(c.id)}" title="${showLiveRig ? 'Switch to snapshot portrait' : 'Switch to live Rig Forge rig'}" aria-label="Toggle live rig for ${escapeHtml(c.name)}">✦</button>`
+            : '';
+
           tile.innerHTML = `
+            ${showLiveRig ? '<div class="rf-live-mount"></div>' : ''}
             <div class="stage-tile-header">
               <span>${escapeHtml(habitat.label)}</span>
               <span class="stage-tile-header-right">
-                <span data-stage-status>${speaking ? 'Speaking' : escapeHtml(idle)}</span>
+                <span data-stage-status>${speaking ? 'Speaking' : escapeHtml(showLiveRig ? liveEmotion : idle)}</span>
+                ${liveToggleBtn}
                 <button type="button" class="stage-spot-btn promote" data-p-promote="${escapeHtml(w.windowId)}" title="Promote ${escapeHtml(c.name)} to Main Stage" aria-label="Promote ${escapeHtml(c.name)} to Main Stage">←</button>
                 <button type="button" class="stage-spot-btn close" data-p-close="${escapeHtml(w.windowId)}" title="Close ${escapeHtml(c.name)}" aria-label="Close ${escapeHtml(c.name)}">✕</button>
               </span>
             </div>
+            ${showLiveRig ? '' : `
             <div class="stage-tile-body">
               <div class="stage-avatar-rig ${bodyIdle}">
                 ${tailHtml}
@@ -847,7 +866,7 @@
                   </svg>
                 </div>
               </div>
-            </div>
+            </div>`}
             <div class="stage-tile-footer">
               <div style="min-width:0">
                 <p class="stage-tile-name">${escapeHtml(c.name)}</p>
@@ -859,6 +878,33 @@
               </div>
             </div>
           `;
+
+          if (showLiveRig) {
+            const mountEl = tile.querySelector('.rf-live-mount');
+            if (mountEl) {
+              window.RigForgeLive.mount(mountEl, {
+                profile: c.rigProfile,
+                emotion: liveEmotion,
+                gestureId: (lastRx && lastRx.gesture) || (speaking ? 'nod' : 'none'),
+                gestureTriggerKey: (lastRx && lastRx.seq) || 0,
+                speaking,
+                viseme: 'REST',
+                audioOpenness: 0,
+                paused: Boolean(w.minimized),
+                muted: Boolean(w.muted),
+                compact: isCompact,
+                ambientKey: w.windowId,
+                roomId: 'private',
+              });
+            }
+          }
+
+          tile.querySelector('[data-p-live]')?.addEventListener('click', (e) => {
+            e.stopPropagation();
+            if (preferSnapshotByChar.has(c.id)) preferSnapshotByChar.delete(c.id);
+            else preferSnapshotByChar.add(c.id);
+            renderPrivateCrew();
+          });
 
           tile.querySelector('[data-p-speak]')?.addEventListener('click', (e) => {
             e.stopPropagation();
@@ -2093,6 +2139,29 @@
         const open = liveAmp > 0.01 ? Math.min(1, Math.max(0.06, shape.open * 0.45 + liveAmp * 0.65)) : shape.open;
 
         tile.dataset.viseme = code;
+        const mountEl = tile.querySelector('.rf-live-mount');
+        if (mountEl && window.RigForgeLive) {
+          const wObj = windows.find((item) => item.windowId === winId);
+          const cObj = wObj ? findChar(wObj.characterId) : null;
+          if (cObj && cObj.rigProfile && window.RigForgeLive.isValidProfile(cObj.rigProfile)) {
+            const rx = lastReactionByWin.get(winId);
+            const emotion = (rx && rx.emotion) || (cObj.rigProfile.personality && cObj.rigProfile.personality.defaultEmotion) || 'neutral';
+            window.RigForgeLive.update(mountEl, {
+              profile: cObj.rigProfile,
+              emotion,
+              gestureId: (rx && rx.gesture) || 'nod',
+              gestureTriggerKey: (rx && rx.seq) || 0,
+              speaking: true,
+              viseme: code,
+              audioOpenness: open,
+              paused: false,
+              muted: Boolean(wObj && wObj.muted),
+              compact: tile.classList.contains('compact-w') || tile.classList.contains('compact-h'),
+              ambientKey: winId,
+              roomId: wObj && getRoomId(wObj) === 'private' ? 'private' : 'stage',
+            });
+          }
+        }
         const mouth = tile.querySelector('ellipse');
         if (mouth) {
           mouth.setAttribute('rx', String(Math.max(5, 10 * shape.width)));
@@ -2179,6 +2248,7 @@
     const layer = document.getElementById('stage-tiles-layer');
     if (!layer) return;
     layer.innerHTML = '';
+    if (window.RigForgeLive) window.RigForgeLive.unmountDetached();
 
     const sWins = getStageWindows();
     const viewport = getStageViewport();
@@ -2258,16 +2328,32 @@
             ? `<svg class="stage-tail ${idle === 'tail-flick' ? 'idle-tail-flick' : ''}" viewBox="0 0 64 40" aria-hidden="true"><path d="M2 20 Q28 4 56 18 Q36 28 2 20 Z" fill="${escapeHtml(habitat.accentHex)}88" stroke="${escapeHtml(habitat.accentHex)}" stroke-width="1.5"/></svg>`
             : '';
 
+      const hasLiveRig = Boolean(window.RigForgeLive && window.RigForgeLive.isValidProfile(char.rigProfile));
+      const showLiveRig = hasLiveRig && !preferSnapshotByChar.has(char.id);
+      const lastRx = lastReactionByWin.get(win.windowId);
+      const liveEmotion = showLiveRig
+        ? (lastRx && lastRx.emotion) || (char.rigProfile.personality && char.rigProfile.personality.defaultEmotion) || 'neutral'
+        : 'neutral';
+      if (showLiveRig) tile.classList.add('live-rig-tile');
+      tile.dataset.renderMode = showLiveRig ? 'live-rig' : 'snapshot';
+
+      const liveToggleBtn = hasLiveRig
+        ? `<button type="button" class="stage-spot-btn live-toggle ${showLiveRig ? 'active' : ''}" data-st-act="live-toggle" title="${showLiveRig ? 'Switch to snapshot portrait' : 'Switch to live Rig Forge rig'}" aria-label="Toggle live rig for ${escapeHtml(char.name)}">✦</button>`
+        : '';
+
       const bodyIdle = idle === 'head-tilt' ? 'idle-head-tilt' : 'idle-breathing';
       tile.innerHTML = `
+        ${showLiveRig ? '<div class="rf-live-mount"></div>' : ''}
         <div class="stage-tile-header">
           <span data-stage-habitat>${escapeHtml(habitat.label)}${panLabel ? ` · ${escapeHtml(panLabel)}` : ''}</span>
           <span class="stage-tile-header-right">
-            <span data-stage-status>${speaking ? (ducked ? 'Ducked' : 'Speaking') : qPos > 0 ? `Queued #${qPos}` : escapeHtml(idle)}</span>
+            <span data-stage-status>${speaking ? (ducked ? 'Ducked' : 'Speaking') : qPos > 0 ? `Queued #${qPos}` : escapeHtml(showLiveRig ? liveEmotion : idle)}</span>
+            ${liveToggleBtn}
             <button type="button" class="stage-spot-btn promote" data-st-act="to-private" title="Move ${escapeHtml(char.name)} to Private Crew" aria-label="Move ${escapeHtml(char.name)} to Private Crew">→</button>
             <button type="button" class="stage-spot-btn ${isPinned ? 'active' : ''}" data-st-act="spot" aria-label="${isPinned ? `Release spotlight on ${escapeHtml(char.name)}` : `Spotlight ${escapeHtml(char.name)}`}" aria-pressed="${isPinned}" title="${isPinned ? 'Release spotlight pin' : 'Pin spotlight camera'}">◎</button>
           </span>
         </div>
+        ${showLiveRig ? '' : `
         <div class="stage-tile-body">
           <div class="stage-avatar-rig ${bodyIdle}">
             ${tailHtml}
@@ -2281,7 +2367,7 @@
               </svg>
             </div>
           </div>
-        </div>
+        </div>`}
         <div class="stage-tile-footer">
           <div>
             <p class="stage-tile-name">${escapeHtml(char.name)}</p>
@@ -2294,6 +2380,33 @@
         </div>
         <div class="resize-handle"></div>
       `;
+
+      if (showLiveRig) {
+        const mountEl = tile.querySelector('.rf-live-mount');
+        if (mountEl) {
+          window.RigForgeLive.mount(mountEl, {
+            profile: char.rigProfile,
+            emotion: liveEmotion,
+            gestureId: (lastRx && lastRx.gesture) || (speaking ? 'nod' : 'none'),
+            gestureTriggerKey: (lastRx && lastRx.seq) || 0,
+            speaking,
+            viseme: 'REST',
+            audioOpenness: 0,
+            paused: Boolean(win.minimized),
+            muted: Boolean(win.muted),
+            compact: win.w < 275 || win.h < 215,
+            ambientKey: win.windowId,
+            roomId: 'stage',
+          });
+        }
+      }
+
+      tile.querySelector('[data-st-act="live-toggle"]')?.addEventListener('click', (e) => {
+        e.stopPropagation();
+        if (preferSnapshotByChar.has(char.id)) preferSnapshotByChar.delete(char.id);
+        else preferSnapshotByChar.add(char.id);
+        renderStageTiles();
+      });
 
       tile.querySelector('[data-st-act="to-private"]')?.addEventListener('click', (e) => {
         e.stopPropagation();
@@ -2451,9 +2564,14 @@
   function speakText(text, char, muted) {
     if (muted || !('speechSynthesis' in window)) return;
     window.speechSynthesis.cancel();
-    const u = new SpeechSynthesisUtterance(text);
-    u.pitch = (char.voice && char.voice.pitch) || 1;
-    u.rate = (char.voice && char.voice.speed) || 1;
+    const shaped =
+      window.RigForgeLive && char && char.rigProfile
+        ? window.RigForgeLive.shapeSpeechForProfile(char.rigProfile, text, window.speechSynthesis.getVoices())
+        : null;
+    const u = new SpeechSynthesisUtterance((shaped && shaped.text) || text);
+    u.pitch = (shaped && shaped.pitch) || (char.voice && char.voice.pitch) || 1;
+    u.rate = (shaped && shaped.rate) || (char.voice && char.voice.speed) || 1;
+    if (shaped && shaped.voice) u.voice = shaped.voice;
     window.speechSynthesis.speak(u);
   }
 
@@ -2548,6 +2666,17 @@
     stageBusy = true;
     updateTray();
     const memCtx = buildMemoryContextBlockStandalone(char.id, room);
+    const rxEval =
+      window.RigForgeLive && char.rigProfile
+        ? window.RigForgeLive.evaluateReaction(char.rigProfile, promptText)
+        : null;
+    if (rxEval && rxEval.matched && rxEval.reaction) {
+      reactionTriggerSeq += 1;
+      lastReactionByWin.set(win.windowId, { ...rxEval.reaction, seq: reactionTriggerSeq });
+    } else {
+      lastReactionByWin.delete(win.windowId);
+    }
+
     const res = await window.FriendBotMCP.runInference({
       character: char,
       prompt: promptText,
@@ -2555,12 +2684,16 @@
       memoryBlock: memCtx.block,
       memoryTitle: memCtx.title,
     });
+    const finalText =
+      res.backend !== 'llama.cpp' && rxEval && rxEval.responseLine
+        ? rxEval.responseLine
+        : res.text;
     if (room === 'stage') totalTokens += res.tokens;
     const replyTime = new Date().toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
     win.messages.push({
       role: 'agent',
       sender: `${char.name} (${res.backend} · ${res.latencyMs}ms)`,
-      text: res.text,
+      text: finalText,
       time: replyTime,
     });
     if (room === 'private') {
@@ -2568,7 +2701,7 @@
         id: `pe-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
         kind: 'agent',
         sender: char.name,
-        text: res.text,
+        text: finalText,
         time: replyTime,
       });
       renderPrivateCrew();
@@ -2579,8 +2712,8 @@
     updateTray();
     const busMuted = room === 'private' ? privateBusMuted : stageBusMuted;
     if (!busMuted && !win.muted) {
-      if (room === 'private') startAgentSpeech(win, char, res.text);
-      else speakText(res.text, char, win.muted);
+      if (room === 'private') startAgentSpeech(win, char, finalText);
+      else speakText(finalText, char, win.muted);
     }
   }
 
@@ -2841,7 +2974,10 @@
             y: 40 + offset,
             w: 440,
             h: 340,
-            z: window.FriendBotWM.nextZ(),
+            z: Math.max(
+              window.FriendBotWM.nextZ(),
+              ...windows.map((w) => (w.z || 0) + 1),
+            ),
             minimized: false,
             maximized: false,
             muted: false,
@@ -3249,11 +3385,20 @@
           idleMood: 'Imported from .rigforge',
         };
         parsed.knowledgeBase = Array.isArray(parsed.knowledgeBase) ? parsed.knowledgeBase : [];
-        characters.push(parsed);
+        const existingIdx = characters.findIndex((c) => c.id === parsed.id);
+        let msg;
+        if (existingIdx >= 0) {
+          characters[existingIdx] = parsed;
+          msg = `Updated "${parsed.name}" in place${parsed.rigProfile ? ' (live Rig Forge rig)' : ''}.`;
+        } else {
+          characters.push(parsed);
+          msg = `Imported "${parsed.name}"${parsed.rigProfile ? ' with live Rig Forge rig' : ''}. Click Mount above to open window.`;
+        }
         persist();
         renderCommandLists();
+        renderWindows();
         status.hidden = false;
-        status.textContent = `Imported "${parsed.name}". Click Mount above to open window.`;
+        status.textContent = msg;
       } catch (err) {
         status.hidden = false;
         status.textContent = `Import error: ${err.message}`;
@@ -3377,6 +3522,13 @@
       e.currentTarget.setAttribute('aria-pressed', String(spatialEnabled));
       if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setSpatialEnabled(spatialEnabled);
       renderStageTiles();
+    });
+
+    document.getElementById('stage-ambient-btn')?.addEventListener('click', (e) => {
+      ambientEnabled = !ambientEnabled;
+      e.currentTarget.classList.toggle('active', ambientEnabled);
+      e.currentTarget.setAttribute('aria-pressed', String(ambientEnabled));
+      if (window.RigForgeLive) window.RigForgeLive.setAmbientEnabled(ambientEnabled);
     });
 
     document.getElementById('stage-cc-btn')?.addEventListener('click', (e) => {
@@ -3577,6 +3729,7 @@
       stageBusMuted = !stageBusMuted;
       if (stageBusMuted) muteRoomAudioImmediately('stage');
       else if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setRoomMuted('stage', false);
+      if (window.RigForgeLive) window.RigForgeLive.setRoomMuted('stage', stageBusMuted);
       renderRoomLayout();
       renderStageTiles();
       renderCaptions();
@@ -3586,6 +3739,7 @@
       privateBusMuted = !privateBusMuted;
       if (privateBusMuted) muteRoomAudioImmediately('private');
       else if (window.FriendBotAudioMixer) window.FriendBotAudioMixer.setRoomMuted('private', false);
+      if (window.RigForgeLive) window.RigForgeLive.setRoomMuted('private', privateBusMuted);
       renderPrivateCrew();
     });
 

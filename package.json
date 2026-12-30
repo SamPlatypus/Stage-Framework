@@ -6,7 +6,8 @@
   "scripts": {
     "dev": "tsx server.ts",
     "start": "node server.ts",
-    "build": "vite build",
+    "build:desktop-os": "esbuild src/standalone/rigForgeMount.tsx --bundle --format=iife --minify --jsx=automatic --define:process.env.NODE_ENV='\"production\"' --target=es2020 --outfile=public/desktop-os/rigforge-live.js",
+    "build": "npm run build:desktop-os && vite build",
     "preview": "vite preview",
     "clean": "rm -rf dist server.js",
     "lint": "tsc --noEmit"

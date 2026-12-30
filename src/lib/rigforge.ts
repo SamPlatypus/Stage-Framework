@@ -1,6 +1,8 @@
+import { evaluateRigForgeReactions } from './rigForgeLiveBridge';
 import type {
   BehaviorState,
   KnowledgeEntry,
+  MatchedReaction,
   RigForgeCharacter,
   ValidationIssue,
   ValidationResult,
@@ -301,6 +303,7 @@ export interface TransitionResult {
   nextStateId: string;
   changed: boolean;
   reason: string;
+  matchedReaction?: MatchedReaction | null;
 }
 
 export function evaluateStateMachine(
@@ -308,11 +311,33 @@ export function evaluateStateMachine(
   currentStateId: string,
   inputText: string,
 ): TransitionResult {
-  // Always prepend a leading space so word-boundary keywords (e.g. " hi") match at index 0 too.
-  const lower = ` ${inputText.toLowerCase()}`;
   const validCurrent = character.stateMachine.states.some((s) => s.id === currentStateId)
     ? currentStateId
     : character.stateMachine.initialState;
+
+  // Prefer direct Rig Forge ReactionRule matching when a live rigProfile is attached.
+  // This preserves non-word/punctuation/emoji triggers, exact moods/gestures, and responseLine.
+  if (character.rigProfile?.personality?.reactions?.length) {
+    const evalRes = evaluateRigForgeReactions(character.rigProfile, inputText);
+    if (evalRes.matched && evalRes.reaction) {
+      const matchedState = character.stateMachine.states.find((s) => {
+        if (evalRes.stateSlug && (s.id === evalRes.stateSlug || s.id.startsWith(`${evalRes.stateSlug}-`))) {
+          return true;
+        }
+        return s.label.trim().toLowerCase() === evalRes.reaction!.label.trim().toLowerCase();
+      });
+      const nextStateId = matchedState?.id ?? validCurrent;
+      return {
+        nextStateId,
+        changed: nextStateId !== validCurrent || Boolean(evalRes.reaction),
+        reason: evalRes.reason,
+        matchedReaction: evalRes.reaction,
+      };
+    }
+  }
+
+  // Always prepend a leading space so word-boundary keywords (e.g. " hi") match at index 0 too.
+  const lower = ` ${inputText.toLowerCase()}`;
 
   for (const transition of character.stateMachine.transitions) {
     const matchesFrom = transition.from === '*' || transition.from === validCurrent;
@@ -327,6 +352,7 @@ export function evaluateStateMachine(
         nextStateId: transition.to,
         changed: transition.to !== validCurrent,
         reason: `${transition.reason} (trigger: "${matchedKeyword.trim() || matchedKeyword}")`,
+        matchedReaction: null,
       };
     }
   }
@@ -335,6 +361,7 @@ export function evaluateStateMachine(
     nextStateId: validCurrent,
     changed: false,
     reason: 'Remained in current behavioral state.',
+    matchedReaction: null,
   };
 }
 

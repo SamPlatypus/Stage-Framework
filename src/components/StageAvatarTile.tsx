@@ -98,19 +98,33 @@ export function StageAvatarTile({
   const liveEmotion = useMemo(
     () =>
       inferRigEmotionFromState(
-        currentBehaviorState,
+        runtime.lastReaction
+          ? {
+              id: currentBehaviorState?.id ?? 'reaction',
+              label: runtime.lastReaction.label,
+              toneBias: runtime.lastReaction.toneNote,
+              rigEmotion: runtime.lastReaction.emotion,
+            }
+          : currentBehaviorState,
         character.rigProfile?.personality?.defaultEmotion ?? 'neutral',
       ),
-    [currentBehaviorState, character.rigProfile?.personality?.defaultEmotion],
+    [currentBehaviorState, runtime.lastReaction, character.rigProfile?.personality?.defaultEmotion],
   );
 
   const liveGesture = useMemo(
     () =>
       inferRigGestureFromState(
-        currentBehaviorState,
+        runtime.lastReaction
+          ? {
+              id: currentBehaviorState?.id ?? 'reaction',
+              label: runtime.lastReaction.label,
+              toneBias: runtime.lastReaction.toneNote,
+              rigGesture: runtime.lastReaction.gesture,
+            }
+          : currentBehaviorState,
         runtime.speaking ? 'turn_start' : 'state_change',
       ),
-    [currentBehaviorState, runtime.speaking],
+    [currentBehaviorState, runtime.lastReaction, runtime.speaking],
   );
 
   useEffect(() => {
@@ -118,10 +132,10 @@ export function StageAvatarTile({
     const startedSpeaking = !prevSpeakingRef.current && runtime.speaking;
     prevStateIdRef.current = runtime.currentStateId;
     prevSpeakingRef.current = runtime.speaking;
-    if ((stateChanged || startedSpeaking) && showLiveRig) {
+    if ((stateChanged || startedSpeaking || runtime.lastReaction) && showLiveRig) {
       setGestureTriggerKey((k) => k + 1);
     }
-  }, [runtime.currentStateId, runtime.speaking, showLiveRig]);
+  }, [runtime.currentStateId, runtime.speaking, runtime.lastReaction, showLiveRig]);
 
   const habitat = character.appearance.habitat ?? {
     label: 'Neutral Stage',
@@ -270,7 +284,10 @@ export function StageAvatarTile({
               viseme={mapStageVisemeToRigViseme(activeViseme.code)}
               audioOpenness={effectiveOpen}
               paused={runtime.paused}
+              muted={runtime.muted}
               compact={compact}
+              ambientKey={runtime.windowId}
+              roomId={runtime.roomId === 'private' ? 'private' : 'stage'}
             />
           </RigForgeErrorBoundary>
         </div>

@@ -17,6 +17,8 @@ import { createRigMemory, stepRigFrame } from '../vendor/rigforge/engine/rigEngi
 import { getEffectiveSpecies } from '../vendor/rigforge/engine/species';
 import { resolveSpringPhysicsConfig, SpringPhysicsEngine } from '../vendor/rigforge/engine/springPhysics';
 import { resolveVoiceProfile } from '../vendor/rigforge/engine/voiceProfiles';
+import { rigForgeAmbientHub } from '../lib/rigForgeAmbientHub';
+import type { StageRoomId } from '../lib/types';
 import type {
   AvatarProfile,
   EmotionId,
@@ -65,7 +67,10 @@ export interface RigForgeLiveStageProps {
   viseme: 'rest' | 'A' | 'E' | 'I' | 'O' | 'U' | 'FV' | 'MBP';
   audioOpenness: number;
   paused?: boolean;
+  muted?: boolean;
   compact?: boolean;
+  ambientKey?: string;
+  roomId?: StageRoomId;
   svgRef?: React.RefObject<SVGSVGElement | null>;
   className?: string;
 }
@@ -93,7 +98,10 @@ export function RigForgeLiveStage({
   viseme,
   audioOpenness,
   paused = false,
+  muted = false,
   compact = false,
+  ambientKey,
+  roomId = 'stage',
   svgRef,
   className = '',
 }: RigForgeLiveStageProps) {
@@ -336,6 +344,26 @@ export function RigForgeLiveStage({
     pointerRef.current = { x: 0, y: 0, active: false };
   };
 
+  // Register this live habitat with the shared Stage Ambient Hub
+  useEffect(() => {
+    if (!ambientKey) return;
+    rigForgeAmbientHub.registerSlot({
+      windowId: ambientKey,
+      roomId,
+      environment,
+      tileMuted: muted,
+      speaking,
+      paused,
+    });
+  }, [ambientKey, roomId, environment, muted, speaking, paused]);
+
+  useEffect(() => {
+    if (!ambientKey) return;
+    return () => {
+      rigForgeAmbientHub.unregisterSlot(ambientKey);
+    };
+  }, [ambientKey]);
+
   const handleTap = (e: React.MouseEvent<HTMLDivElement>) => {
     const rect = containerRef.current?.getBoundingClientRect();
     if (!rect || rect.width === 0 || rect.height === 0) return;
@@ -345,6 +373,9 @@ export function RigForgeLiveStage({
     rippleRef.current = { x: rx, y: ry, startedAtMs: now };
     gestureRef.current = { id: 'bounce', startMs: now };
     springEngineRef.current?.triggerJolt(0.65);
+    if (ambientKey) {
+      rigForgeAmbientHub.triggerTap(ambientKey);
+    }
   };
 
   return (

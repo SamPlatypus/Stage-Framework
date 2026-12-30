@@ -1,6 +1,7 @@
 import { evaluateStateMachine, searchLocalKnowledge } from './rigforge';
 import type {
   LocalServicesConfig,
+  MatchedReaction,
   RigForgeCharacter,
   StageEvent,
   WindowRuntime,
@@ -82,10 +83,14 @@ export function buildWindowContextPacket(
     .join('\n');
 
   const memoryClean = stageMemoryBlock.trim();
+  const matchedReaction = transition.matchedReaction ?? null;
   const compiledSystemPrompt = [
     character.systemPrompt,
     `Role: ${character.role === 'director' ? 'Director / Stage Manager' : 'Specialized Friendbot'}.`,
     `Active state: ${activeState.label} — ${activeState.instruction} (tone bias: ${activeState.toneBias}).`,
+    matchedReaction
+      ? `Triggered Rig Forge reaction "${matchedReaction.label}": mood=${matchedReaction.emotion}, gesture=${matchedReaction.gesture}${matchedReaction.toneNote ? `, tone=${matchedReaction.toneNote}` : ''}${matchedReaction.responseLine ? `. Example reply: "${matchedReaction.responseLine}"` : '.'}`
+      : '',
     `Tone profile: ${character.tone.verbosity} verbosity; ${character.tone.responseStyle}; ${character.tone.speakingCadence}.`,
     character.constraints.length > 0 ? `Constraints: ${character.constraints.join(' | ')}` : '',
     memoryClean ? `Stage Memory (previous sessions):\n${memoryClean}` : '',
@@ -101,6 +106,7 @@ export function buildWindowContextPacket(
     ragHits,
     transition,
     activeState,
+    matchedReaction,
   };
 }
 
@@ -116,7 +122,13 @@ export function synthesizeLocalAgentReply(
   ragSnippets: string[],
   activeBroadcast: string,
   stageMemoryTitle = '',
+  matchedReaction: MatchedReaction | null = null,
 ): string {
+  // When a Rig Forge reaction includes an authored responseLine, play it verbatim in local mode.
+  if (matchedReaction?.responseLine?.trim()) {
+    return matchedReaction.responseLine.trim();
+  }
+
   const cleanPrompt = inputText.trim().replace(/\s+/g, ' ');
   const topicSnippet =
     cleanPrompt.length > 84 ? `${cleanPrompt.slice(0, 81).trimEnd()}...` : cleanPrompt;
@@ -171,6 +183,7 @@ export interface AgentTurnResult {
   stateChanged: boolean;
   ragTitles: string[];
   error: string | null;
+  matchedReaction?: MatchedReaction | null;
 }
 
 export async function runWindowTurn(params: {
@@ -240,6 +253,7 @@ export async function runWindowTurn(params: {
         stateChanged: packet.transition.changed,
         ragTitles,
         error: null,
+        matchedReaction: packet.matchedReaction,
       };
     } catch (err) {
       const errMsg = err instanceof Error ? err.message : 'Unable to reach llama.cpp endpoint.';
@@ -252,6 +266,7 @@ export async function runWindowTurn(params: {
           ragSnippets,
           activeBroadcast,
           stageMemoryTitle,
+          packet.matchedReaction,
         ),
         backend: 'local-sim',
         latencyMs: Math.round(performance.now() - startedAt),
@@ -260,6 +275,7 @@ export async function runWindowTurn(params: {
         stateChanged: packet.transition.changed,
         ragTitles,
         error: `llama.cpp unavailable (${errMsg}); ran local simulator.`,
+        matchedReaction: packet.matchedReaction,
       };
     }
   }
@@ -277,6 +293,7 @@ export async function runWindowTurn(params: {
       ragSnippets,
       activeBroadcast,
       stageMemoryTitle,
+      packet.matchedReaction,
     ),
     backend: 'local-sim',
     latencyMs: Math.round(performance.now() - startedAt),
@@ -285,6 +302,7 @@ export async function runWindowTurn(params: {
     stateChanged: packet.transition.changed,
     ragTitles,
     error: null,
+    matchedReaction: packet.matchedReaction,
   };
 }
 

@@ -1,9 +1,10 @@
 import type { VisemeCode } from './visemeEngine';
-import type { BehaviorState } from './types';
+import type { BehaviorState, MatchedReaction } from './types';
 import type {
   AvatarProfile,
   EmotionId,
   GestureId,
+  ReactionRule,
   VisemeId,
 } from '../vendor/rigforge/engine/types';
 
@@ -120,4 +121,187 @@ export function inferRigGestureFromState(
   if (/(focus|analy|plan|review|debug)/.test(haystack)) return 'leanIn';
 
   return event === 'turn_start' ? 'nod' : 'none';
+}
+
+export interface RigForgeReactionEvaluation {
+  matched: boolean;
+  rule: ReactionRule | null;
+  reaction: MatchedReaction | null;
+  reason: string;
+  emotion: EmotionId;
+  gesture: GestureId;
+  responseLine: string | null;
+  toneNote: string | null;
+  stateSlug: string | null;
+}
+
+const QUESTION_LEAD_RE =
+  /^(who|what|where|when|why|how|can|could|would|should|is|are|do|does|did|will)\b/i;
+
+function slugifyReactionLabel(label: string): string {
+  return label
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '');
+}
+
+/**
+ * Safely splits a Rig Forge `ReactionRule.pattern` (plain words, pipe-separated terms,
+ * simple regex anchors/groups, punctuation, or emojis) into literal match tokens.
+ * Avoids executing arbitrary user regexes so malformed or catastrophic patterns cannot hang.
+ */
+function extractSafePatternTokens(rawPattern: string): string[] {
+  const cleaned = rawPattern
+    .trim()
+    .replace(/^\(\?i\)/, '')
+    .replace(/\(\?:/g, '(')
+    .replace(/\\b/g, '')
+    .replace(/[\^$]/g, '');
+
+  // Peel one outer grouping pair if present, e.g. "(hi|hello|hey)"
+  const unwrapped =
+    cleaned.startsWith('(') && cleaned.endsWith(')') && cleaned.indexOf(')', 1) === cleaned.length - 1
+      ? cleaned.slice(1, -1)
+      : cleaned;
+
+  const out: string[] = [];
+  for (const part of unwrapped.split(/[|,]/)) {
+    const token = part
+      .replace(/\\([.*+?^${}()|[\]\\/])/g, '$1')
+      .replace(/[()]/g, '')
+      .trim()
+      .toLowerCase();
+    if (token.length > 0 && token.length <= 64) {
+      out.push(token);
+    }
+  }
+  return out;
+}
+
+function isWordChar(ch: string | undefined): boolean {
+  return Boolean(ch && /[a-z0-9_]/i.test(ch));
+}
+
+function matchLiteralToken(lowerInput: string, token: string): boolean {
+  const startsWord = isWordChar(token[0]);
+  const endsWord = isWordChar(token[token.length - 1]);
+
+  if (!startsWord && !endsWord) {
+    // Punctuation or emoji token (e.g. ":)", "<3", "!?", "...", "🔥")
+    return lowerInput.includes(token);
+  }
+
+  let from = 0;
+  while (from <= lowerInput.length - token.length) {
+    const idx = lowerInput.indexOf(token, from);
+    if (idx === -1) return false;
+    const prevOk = !startsWord || !isWordChar(lowerInput[idx - 1]);
+    const nextOk = !endsWord || !isWordChar(lowerInput[idx + token.length]);
+    if (prevOk && nextOk) return true;
+    from = idx + 1;
+  }
+  return false;
+}
+
+/**
+ * Evaluates `profile.personality.reactions` directly in O(n) safe time without regex compilation.
+ * Supports plain words, pipe-separated groups, punctuation/emojis, and question triggers.
+ */
+export function evaluateRigForgeReactions(
+  profile: Pick<AvatarProfile, 'personality'> | null | undefined,
+  inputText: string,
+): RigForgeReactionEvaluation {
+  const defaultEmotion: EmotionId =
+    profile?.personality?.defaultEmotion && VALID_EMOTIONS.has(profile.personality.defaultEmotion)
+      ? profile.personality.defaultEmotion
+      : 'neutral';
+
+  const empty: RigForgeReactionEvaluation = {
+    matched: false,
+    rule: null,
+    reaction: null,
+    reason: 'No Rig Forge reaction rule matched.',
+    emotion: defaultEmotion,
+    gesture: 'none',
+    responseLine: null,
+    toneNote: null,
+    stateSlug: null,
+  };
+
+  const trimmed = inputText.trim();
+  const reactions = profile?.personality?.reactions;
+  if (!trimmed || !Array.isArray(reactions) || reactions.length === 0) {
+    return empty;
+  }
+
+  const lower = trimmed.toLowerCase();
+  let firstQuestionFallback: { rule: ReactionRule; token: string } | null = null;
+
+  for (const rule of reactions) {
+    if (!rule || rule.triggerType === 'silence') continue;
+
+    const tokens = typeof rule.pattern === 'string' ? extractSafePatternTokens(rule.pattern) : [];
+    const matchedToken = tokens.find((tok) => matchLiteralToken(lower, tok));
+
+    if (matchedToken) {
+      const emotion: EmotionId = VALID_EMOTIONS.has(rule.emotion) ? rule.emotion : defaultEmotion;
+      const gesture: GestureId = VALID_GESTURES.has(rule.gesture) ? rule.gesture : 'none';
+      const label = rule.label?.trim() || 'Reaction';
+      const responseLine = rule.responseLine?.trim() || '';
+      const toneNote = rule.toneNote?.trim() || '';
+      return {
+        matched: true,
+        rule,
+        reaction: {
+          label,
+          emotion,
+          gesture,
+          responseLine,
+          toneNote,
+          triggerType: rule.triggerType,
+        },
+        reason: `${label} (pattern: "${matchedToken}")`,
+        emotion,
+        gesture,
+        responseLine: responseLine || null,
+        toneNote: toneNote || null,
+        stateSlug: slugifyReactionLabel(label) || null,
+      };
+    }
+
+    if (rule.triggerType === 'question' && !firstQuestionFallback) {
+      if (trimmed.includes('?') || QUESTION_LEAD_RE.test(trimmed)) {
+        firstQuestionFallback = { rule, token: trimmed.includes('?') ? '?' : 'question' };
+      }
+    }
+  }
+
+  if (firstQuestionFallback) {
+    const { rule, token } = firstQuestionFallback;
+    const emotion: EmotionId = VALID_EMOTIONS.has(rule.emotion) ? rule.emotion : defaultEmotion;
+    const gesture: GestureId = VALID_GESTURES.has(rule.gesture) ? rule.gesture : 'none';
+    const label = rule.label?.trim() || 'Question';
+    const responseLine = rule.responseLine?.trim() || '';
+    const toneNote = rule.toneNote?.trim() || '';
+    return {
+      matched: true,
+      rule,
+      reaction: {
+        label,
+        emotion,
+        gesture,
+        responseLine,
+        toneNote,
+        triggerType: rule.triggerType,
+      },
+      reason: `${label} (trigger: "${token}")`,
+      emotion,
+      gesture,
+      responseLine: responseLine || null,
+      toneNote: toneNote || null,
+      stateSlug: slugifyReactionLabel(label) || null,
+    };
+  }
+
+  return empty;
 }

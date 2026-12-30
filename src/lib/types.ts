@@ -115,6 +115,15 @@ export interface RigForgeCharacter {
   updatedAt: string;
 }
 
+export interface MatchedReaction {
+  label: string;
+  emotion: string;
+  gesture: string;
+  responseLine: string;
+  toneNote: string;
+  triggerType: string;
+}
+
 export interface WindowRuntime {
   windowId: string;
   characterId: string;
@@ -131,6 +140,7 @@ export interface WindowRuntime {
   busy: boolean;
   speaking: boolean;
   roomId?: StageRoomId;
+  lastReaction?: MatchedReaction | null;
 }
 
 export type StageEventKind =

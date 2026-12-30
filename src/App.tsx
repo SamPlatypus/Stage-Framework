@@ -29,6 +29,8 @@ import {
 } from './lib/stageMemory';
 import { speakWithVoiceProfile, stopAgentSpeech, stopAllSpeech } from './lib/audioBridge';
 import { getTimelineDurationMs, textToVisemeTimeline } from './lib/visemeEngine';
+import { getEffectiveSpecies } from './vendor/rigforge/engine/species';
+import { resolveVoiceProfile } from './vendor/rigforge/engine/voiceProfiles';
 import type {
   LocalServicesConfig,
   RigForgeCharacter,
@@ -350,6 +352,10 @@ export default function App() {
       );
     }
 
+    const rigVoice = char.rigProfile
+      ? resolveVoiceProfile(getEffectiveSpecies(char.rigProfile).id, char.rigProfile.id)
+      : undefined;
+
     const startedAt = performance.now();
     const res = await speakWithVoiceProfile(line, char.voice, services.kokoroEndpoint, {
       agentKey: windowId,
@@ -357,6 +363,7 @@ export default function App() {
       roomId: win.roomId === 'private' ? 'private' : 'stage',
       allowSimultaneous,
       spatial,
+      rigVoice,
     });
     const elapsed = performance.now() - startedAt;
 
@@ -483,6 +490,7 @@ export default function App() {
                   lastBackendUsed: result.backend,
                   turnCount: item.turnCount + 1,
                   error: result.error,
+                  lastReaction: result.matchedReaction ?? null,
                 }
               : item,
           ),

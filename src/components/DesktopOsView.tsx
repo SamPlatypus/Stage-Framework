@@ -45,6 +45,7 @@ import {
   updateAgentSpatialMix,
   type SpeechRecognitionController,
 } from '../lib/audioBridge';
+import { rigForgeAmbientHub } from '../lib/rigForgeAmbientHub';
 import {
   clampSplitRatio,
   DEFAULT_SPLIT_RATIO,
@@ -792,6 +793,7 @@ export function DesktopOsView({
       return true;
     }
   });
+  const [ambientEnabled, setAmbientEnabled] = useState(false);
   const [turnMode, setTurnMode] = useState<TurnTakingMode>(() => {
     try {
       const saved = JSON.parse(localStorage.getItem(STAGE_VIEW_KEY) || '{}') as {
@@ -886,6 +888,16 @@ export function DesktopOsView({
   useEffect(() => {
     setStageSpatialEnabled(spatialEnabled);
   }, [spatialEnabled]);
+
+  useEffect(() => {
+    rigForgeAmbientHub.setEnabled(ambientEnabled);
+  }, [ambientEnabled]);
+
+  useEffect(() => {
+    return () => {
+      rigForgeAmbientHub.setEnabled(false);
+    };
+  }, []);
 
   useEffect(() => {
     setStageDuckingEnabled(duckingEnabled);
@@ -4002,6 +4014,20 @@ export function DesktopOsView({
               }`}
             >
               Spatial
+            </button>
+            <button
+              type="button"
+              data-testid="stage-ambient-toggle"
+              aria-pressed={ambientEnabled}
+              onClick={() => setAmbientEnabled((prev) => !prev)}
+              title="Toggle Rig Forge procedural habitat soundscapes (muted by room bus & per-tile mute)"
+              className={`hidden h-7 items-center whitespace-nowrap rounded-md border px-2 text-[11px] font-medium transition-colors md:inline-flex ${
+                ambientEnabled
+                  ? 'border-teal-500/60 bg-teal-500/15 text-teal-700 dark:text-teal-300'
+                  : 'border-slate-300 bg-white text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-400'
+              }`}
+            >
+              Ambient
             </button>
             <button
               type="button"
