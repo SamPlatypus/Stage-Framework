@@ -1,0 +1,7 @@
+<?xml version='1.0' encoding='utf-8'?>
+<resources>
+    <string name="app_name">Stage Framework</string>
+    <string name="title_activity_main">Stage Framework</string>
+    <string name="package_name">com.stageframework.app</string>
+    <string name="custom_url_scheme">com.stageframework.app</string>
+</resources>
